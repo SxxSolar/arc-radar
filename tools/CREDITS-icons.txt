@@ -1,0 +1,98 @@
+﻿ArcRadar — 图标署名 / Icon credits
+=================================
+
+资源点位图标里的字形取自 game-icons.net（https://game-icons.net），按 CC BY 3.0 使用。
+Icons made by caro-asercion, delapouite, lorc, priorblue, quoting, sbed, skoll.
+
+来源：https://github.com/game-icons/icons ，提交 82d948812bfe3f269ef8f731dcdb07b08160edc4。
+许可全文见同目录 LICENSE-game-icons.txt；许可条款见 https://creativecommons.org/licenses/by/3.0/ 。
+
+改动说明（CC BY 3.0 要求注明）：图标文件原样保存；运行时只取其中的字形路径，去掉整幅
+背景路径，并把填充色改成白色或深色后缩放到徽章内显示。
+
+按作者列出的图标（作者 / 图标名 / 源文件）：
+  caro-asercion / fridge / caro-asercion__fridge.svg
+  caro-asercion / grand-piano / caro-asercion__grand-piano.svg
+  caro-asercion / subway-train / caro-asercion__subway-train.svg
+  delapouite / agave / delapouite__agave.svg
+  delapouite / all-seeing-eye / delapouite__all-seeing-eye.svg
+  delapouite / backpack / delapouite__backpack.svg
+  delapouite / barrel / delapouite__barrel.svg
+  delapouite / basket / delapouite__basket.svg
+  delapouite / broken-wall / delapouite__broken-wall.svg
+  delapouite / button-finger / delapouite__button-finger.svg
+  delapouite / cactus / delapouite__cactus.svg
+  delapouite / cardboard-box / delapouite__cardboard-box.svg
+  delapouite / cargo-crate / delapouite__cargo-crate.svg
+  delapouite / cargo-ship / delapouite__cargo-ship.svg
+  delapouite / cctv-camera / delapouite__cctv-camera.svg
+  delapouite / chainsaw / delapouite__chainsaw.svg
+  delapouite / cherry / delapouite__cherry.svg
+  delapouite / city-car / delapouite__city-car.svg
+  delapouite / corner-flag / delapouite__corner-flag.svg
+  delapouite / delivery-drone / delapouite__delivery-drone.svg
+  delapouite / elevator / delapouite__elevator.svg
+  delapouite / exit-door / delapouite__exit-door.svg
+  delapouite / eye-target / delapouite__eye-target.svg
+  delapouite / fallout-shelter / delapouite__fallout-shelter.svg
+  delapouite / farm-tractor / delapouite__farm-tractor.svg
+  delapouite / fern / delapouite__fern.svg
+  delapouite / fertilizer-bag / delapouite__fertilizer-bag.svg
+  delapouite / first-aid-kit / delapouite__first-aid-kit.svg
+  delapouite / floor-hatch / delapouite__floor-hatch.svg
+  delapouite / flower-star / delapouite__flower-star.svg
+  delapouite / golem-head / delapouite__golem-head.svg
+  delapouite / laptop / delapouite__laptop.svg
+  delapouite / lemon / delapouite__lemon.svg
+  delapouite / lockers / delapouite__lockers.svg
+  delapouite / megaphone / delapouite__megaphone.svg
+  delapouite / metal-golem-head / delapouite__metal-golem-head.svg
+  delapouite / nest-birds / delapouite__nest-birds.svg
+  delapouite / olive / delapouite__olive.svg
+  delapouite / peach / delapouite__peach.svg
+  delapouite / phone / delapouite__phone.svg
+  delapouite / plant-roots / delapouite__plant-roots.svg
+  delapouite / position-marker / delapouite__position-marker.svg
+  delapouite / pulley-hook / delapouite__pulley-hook.svg
+  delapouite / puzzle / delapouite__puzzle.svg
+  delapouite / radio-tower / delapouite__radio-tower.svg
+  delapouite / ropeway / delapouite__ropeway.svg
+  delapouite / sailboat / delapouite__sailboat.svg
+  delapouite / strongbox / delapouite__strongbox.svg
+  delapouite / subway / delapouite__subway.svg
+  delapouite / suitcase / delapouite__suitcase.svg
+  delapouite / warehouse / delapouite__warehouse.svg
+  delapouite / wooden-crate / delapouite__wooden-crate.svg
+  lorc / aerial-signal / lorc__aerial-signal.svg
+  lorc / anchor / lorc__anchor.svg
+  lorc / android-mask / lorc__android-mask.svg
+  lorc / bee / lorc__bee.svg
+  lorc / campfire / lorc__campfire.svg
+  lorc / compass / lorc__compass.svg
+  lorc / frozen-block / lorc__frozen-block.svg
+  lorc / grenade / lorc__grenade.svg
+  lorc / incoming-rocket / lorc__incoming-rocket.svg
+  lorc / key / lorc__key.svg
+  lorc / knapsack / lorc__knapsack.svg
+  lorc / land-mine / lorc__land-mine.svg
+  lorc / mushroom / lorc__mushroom.svg
+  lorc / padlock / lorc__padlock.svg
+  lorc / parachute / lorc__parachute.svg
+  lorc / radar-dish / lorc__radar-dish.svg
+  lorc / rocket / lorc__rocket.svg
+  lorc / snowflake-1 / lorc__snowflake-1.svg
+  lorc / snowman / lorc__snowman.svg
+  lorc / spade / lorc__spade.svg
+  lorc / sprout / lorc__sprout.svg
+  lorc / tornado / lorc__tornado.svg
+  priorblue / battery-100 / priorblue__battery-100.svg
+  quoting / bunker / quoting__bunker.svg
+  sbed / ammo-box / sbed__ammo-box.svg
+  sbed / electric / sbed__electric.svg
+  sbed / rifle / sbed__rifle.svg
+  sbed / shield / sbed__shield.svg
+  skoll / siren / skoll__siren.svg
+  skoll / trench-spade / skoll__trench-spade.svg
+
+本项目自绘的字形（不属于 game-icons.net）：
+  self__drawers.svg — 抽屉柜
