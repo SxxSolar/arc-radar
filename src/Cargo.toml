@@ -1,0 +1,64 @@
+[workspace]
+resolver = "3"
+members = ["arcradar-core", "arcradar-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[workspace.dependencies]
+# 只取引擎用到的 OpenCV 模块；每个都必须在静态构建里存在（见 .toolchain/build_opencv.cmd）。
+opencv = { version = "=0.102.0", default-features = false, features = [
+    "imgproc",
+    "imgcodecs",
+    "features2d",
+    "flann",
+    "calib3d",
+    "video",
+    # 构建时从 LIBCLANG_PATH 加载 libclang，而不是链接它
+    "clang-runtime",
+] }
+
+# 截屏 / 叠加层：DXGI 桌面复制、D3D11、Direct2D、DirectComposition、DirectWrite。
+# 只取应用调用的模块；每个都是 `windows` crate 里的一个特性开关。
+windows = { version = "=0.101.0", features = [
+    "Foundation_Numerics",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    # 托盘图标、弹出菜单、首次运行提示和信息窗口。
+    "Win32_UI_Shell",
+    "Win32_UI_Controls_Dialogs",
+    # 点位与事件排期下载。
+    "Win32_Networking_WinHttp",
+    # 点位图集的可选 WIC 路径。
+    "Win32_Graphics_Imaging",
+] }
+
+# 数据层：配置、点位与清单 JSON，以及数据包清单里携带的逐文件 SHA-256。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

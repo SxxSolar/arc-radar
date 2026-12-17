@@ -1,0 +1,24 @@
+# Rust 构建产物
+target/
+
+# 数据包（tools/pack.py 的输出；随 exe 一起分发，不入库）
+data/
+
+# 打包后的发行版（tools/make_zip.ps1 的输出；由 exe 和 data/ 构建，不保存）
+dist/
+
+# 运行时缓存与截屏
+cache/
+captures/
+
+# Python 原型
+.venv/
+.venv-prototype/
+__pycache__/
+*.pyc
+
+# 临时脚本
+.scratch/
+
+# 构建工具链（OpenCV 源码、静态库、clang、NASM）
+.toolchain/
