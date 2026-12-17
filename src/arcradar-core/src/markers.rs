@@ -171,8 +171,6 @@ pub struct Selection {
 /// 关闭也会画出，只要没有人按名字切换过该种类：`explicit` 保存用户设置过的种类
 /// （配置、预设或工具栏），按种类 id。用户按名字关掉的种类保持关闭。
 /// `Selection::own` 对每个保留下来的行说明它是否属于这类。
-///
-/// `Selection::own` 对每个保留下来的行说明它是否属于这类。
 #[allow(clippy::too_many_arguments)]
 pub fn select(
     set: &MarkerSet,
