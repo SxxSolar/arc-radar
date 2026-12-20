@@ -22,7 +22,7 @@
 
 ## 快速开始
 
-1. 从 [Releases](../../releases) 下载最新版本并解压，保持 `arcradar-app.exe` 与 `data\` 在同一目录；或只取单文件版 `ArcRadar-single.exe`（数据包已附加在 exe 尾部，首次运行自动解到 `%LOCALAPPDATA%\ArcRadar\data-<摘要>`）。
+1. 从 [Releases](../../releases) 下载最新版本并解压，保持 `arcradar-app.exe` 与 `data\` 在同一目录；或只取单文件版 `ArcRadar-single-<版本号>.exe`（数据包已附加在 exe 尾部，首次运行自动解到 `%LOCALAPPDATA%\ArcRadar\data-<摘要>`）。
 2. 游戏以**无边框**或**窗口化全屏**运行；独占全屏下叠加层不可见。
 3. 双击 `arcradar-app.exe`。首次运行会弹出一次性说明：「是」开叠加层，「否」进纯资料模式。
 4. 游戏里打开地图，点位自动出现。
