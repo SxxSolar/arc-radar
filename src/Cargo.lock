@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "arcradar-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arcradar-core",
  "opencv",
@@ -41,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "arcradar-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "opencv",
  "serde",

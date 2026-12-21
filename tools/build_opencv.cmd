@@ -1,15 +1,20 @@
 @echo off
-rem 为 ArcRadar 构建一份精简的静态 OpenCV 4.14（x64、MSVC、静态 CRT）。
-rem 用法: build_opencv.cmd <源码目录> <安装目录> <构建目录>
-rem   例: tools\build_opencv.cmd .toolchain\src\opencv .toolchain\opencv .toolchain\build
-rem 依赖: MSVC Build Tools 2022（VC++ 工具与 CMake 组件）、Windows 11 SDK 26100、NASM。
-rem 安装目录要与 src\.cargo\config.toml 里的 OPENCV_INCLUDE_PATHS / OPENCV_LINK_PATHS 一致
-rem （默认就是 <仓库根>\.toolchain\opencv）。
+rem Build a trimmed static OpenCV 4.14 for ArcRadar (x64, MSVC, static CRT).
+rem Usage: build_opencv.cmd <source dir> <install dir> <build dir>
+rem   e.g. tools\build_opencv.cmd .toolchain\src\opencv .toolchain\opencv .toolchain\build
+rem Needs: MSVC Build Tools 2022 (VC++ tools and CMake), Windows 11 SDK 26100, NASM.
+rem The install dir must match OPENCV_INCLUDE_PATHS / OPENCV_LINK_PATHS in
+rem src\.cargo\config.toml (default: <repo root>\.toolchain\opencv).
+rem
+rem Keep this file pure ASCII. cmd.exe re-seeks the batch file by byte offset after
+rem a `call`, so any multi-byte UTF-8 before the call below makes it resume mid-line
+rem and fail with "The syntax of the command is incorrect".
 setlocal
 set "SRC=%~1"
 set "INSTALL=%~2"
 set "BUILD=%~3"
-rem vcvars 不会动这几个变量；调用方环境里残留的 CC/CXX/INCLUDE 会把 CMake 指到错误的工具链上。
+rem vcvars does not touch these; leftovers in the caller's environment would point
+rem CMake at the wrong toolchain.
 set "CC="
 set "CXX="
 set "INCLUDE="
