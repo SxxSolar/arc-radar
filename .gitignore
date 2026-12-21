@@ -20,7 +20,8 @@ __pycache__/
 # 临时脚本
 .scratch/
 
-# 国服点位数据生成工具（不入库、不上传）
+# 数据生成工具（不入库、不上传）
+tools/cn-extract/
 
 # 构建工具链（OpenCV 源码、静态库、clang、NASM）
 .toolchain/
