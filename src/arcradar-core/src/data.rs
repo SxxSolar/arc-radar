@@ -8,7 +8,7 @@
 //! 数据包由 `tools/pack.py` 写出；本模块只读。参考图一律从内存解码，绝不按路径解码：
 //! `imread` 打不开国服的夹具文件名。
 //!
-//! 标记与地图数据 © MetaForge — <https://metaforge.app/arc-raiders>
+//! 地图几何与点位数据都来自数据包。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -300,12 +300,6 @@ impl Pack {
         })
     }
 
-    /// 一张地图的原始 `markers/<map>.json` 文本；由调用方解析。
-    pub fn read_markers(&self, map: &str) -> Result<String, String> {
-        let path = self.root.join("markers").join(format!("{map}.json"));
-        std::fs::read_to_string(&path).map_err(|e| format!("点位文件无法读取 {}: {e}", path.display()))
-    }
-
     /// 本数据包的地图 id，已排序。
     pub fn map_ids(&self) -> Vec<String> {
         self.manifest.maps.keys().cloned().collect()
@@ -574,7 +568,7 @@ mod tests {
     const MANIFEST: &str = r#"{
       "version": 1,
       "generated": "2026-12-11T08:00:00Z",
-      "attribution": "Map data © MetaForge — https://metaforge.app/arc-raiders",
+      "attribution": "地图几何取自公开瓦片；点位数据为国服点位",
       "maps": {
         "dam": {
           "zh": "大坝战场", "en": "Dam Battlegrounds",
@@ -678,7 +672,7 @@ mod tests {
         write(&dir.join("ref").join("dam_0_whole.jpg"), &jpg);
         write(&dir.join("ref").join("dam_0_whole.feat"), &feat);
         let manifest = format!(
-            r#"{{"version":1,"generated":"2026-12-11T08:00:00Z","attribution":"Map data © MetaForge — https://metaforge.app/arc-raiders","maps":{{"dam":{{"zh":"大坝战场","en":"Dam Battlegrounds","layers":[{{"index":0,"name":"地表"}}],"world":[1634.8691424096007,5260.799310066582,3292.914501442535,2848.1510404315172],"tile":[47.17178678359251,152.00390625,95.2611648323476,82.04135491430883]}}}},"files":[{{"path":"ref/dam_0_whole.jpg","bytes":{},"sha256":"{}"}}],"seams":{{}}}}"#,
+            r#"{{"version":1,"generated":"2026-12-11T08:00:00Z","attribution":"地图几何取自公开瓦片；点位数据为国服点位","maps":{{"dam":{{"zh":"大坝战场","en":"Dam Battlegrounds","layers":[{{"index":0,"name":"地表"}}],"world":[1634.8691424096007,5260.799310066582,3292.914501442535,2848.1510404315172],"tile":[47.17178678359251,152.00390625,95.2611648323476,82.04135491430883]}}}},"files":[{{"path":"ref/dam_0_whole.jpg","bytes":{},"sha256":"{}"}}],"seams":{{}}}}"#,
             jpg.len(),
             hex_sha256(&jpg)
         );
@@ -693,7 +687,7 @@ mod tests {
         let m: Manifest = serde_json::from_str(MANIFEST).expect("manifest");
         assert_eq!(m.version, PACK_VERSION);
         assert_eq!(m.generated, "2026-12-11T08:00:00Z");
-        assert_eq!(m.attribution, "Map data © MetaForge — https://metaforge.app/arc-raiders");
+        assert_eq!(m.attribution, "地图几何取自公开瓦片；点位数据为国服点位");
         assert_eq!(m.maps.len(), 2);
         let dam = &m.maps["dam"];
         assert_eq!(dam.zh, "大坝战场");
@@ -1016,7 +1010,6 @@ mod tests {
         assert!(pack.load_ref("dam_0_whole").is_err());
         assert!(pack.load_ref("dam_1_whole").is_err());
         assert!(pack.load_ref("nosuchmap_0_whole").is_err());
-        assert!(pack.read_markers("dam").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1032,18 +1025,6 @@ mod tests {
         let (pack, _) = Pack::open(&dir).expect("open");
         let err = pack.load_ref("dam_0_whole").err().expect("not an image");
         assert!(err.contains("dam_0_whole.jpg"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn markers_are_returned_as_text() {
-        let dir = temp_dir("markers");
-        write(&dir.join("manifest.json"), MANIFEST.as_bytes());
-        let text = r#"{"map":"dam","fetched":1796928904.0,"pack_version":1,"rows":[]}"#;
-        write(&dir.join("markers").join("dam.json"), text.as_bytes());
-        let (pack, _) = Pack::open(&dir).expect("open");
-        assert_eq!(pack.read_markers("dam").expect("markers"), text);
-        assert!(pack.read_markers("spaceport").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -54,10 +54,15 @@ def main() -> int:
     files = 0
     with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for p in sorted(data.rglob("*")):
-            if p.is_file() and p.name != "manifest.json.tmp":
-                rel = p.relative_to(data).as_posix()
-                zf.write(p, rel)
-                files += 1
+            if not p.is_file() or p.name == "manifest.json.tmp":
+                continue
+            rel = p.relative_to(data).as_posix()
+            # cn-raw 是生成工具的中间产物，程序不读它，
+            # 随包分发等于把国服点位原样送出去。
+            if rel.startswith("cn-raw/"):
+                continue
+            zf.write(p, rel)
+            files += 1
     zip_bytes = tmp_zip.read_bytes()
     tmp_zip.unlink()
     payload = binary + zip_bytes + MAGIC + struct.pack("<Q", len(zip_bytes))

@@ -1,13 +1,11 @@
-"""地图定义：MetaForge 瓦片来源与世界坐标 -> 像素的变换。
+"""地图定义：公开瓦片来源与世界坐标 -> 像素的变换。
 
-瓦片 URL 与范围遵循 MetaForge 自己的 Leaflet 地图配置，如
-dec0y1/arc-raiders-overlay-linux（MIT）中所记载。点位来自 MetaForge 的公开 API，
-署名后即可使用：
-https://metaforge.app/arc-raiders
+瓦片 URL 与范围遵循公开的 Leaflet 地图配置，如
+dec0y1/arc-raiders-overlay-linux（MIT）中所记载。
 
 坐标
 -----------
-``world``  (lat1, lng1, lat2, lng2)  可玩区域，单位 MetaForge 世界坐标（米）。
+``world``  (lat1, lng1, lat2, lng2)  可玩区域，单位参考图世界坐标（米）。
 ``tile``   (y1, x1, y2, x2)          同一区域在 zoom-0 下的瓦片像素。
 缩放级别 z 下的像素：每个轴为 ``2**z * (scale * world + offset)``。
 """
@@ -17,7 +15,6 @@ import math
 from dataclasses import dataclass
 
 TILES = "https://static.metaforge.app"
-API = "https://metaforge.app/api/game-map-data?tableID=arc_map_data&mapID="
 
 
 @dataclass(frozen=True)
@@ -105,7 +102,7 @@ MAPS: dict[str, MapDef] = {m.id: m for m in [
            0, 512, 1, 5, (0, 0, 512 * 32, 512 * 32), (0, 0, 512, 512)),
 ]}
 
-# MetaForge 的 `eventConditions`：每张地图上，事件名 -> 点位
+# 事件位表：每张地图上，事件名 -> 点位
 # `eventConditionMask` 中的位下标。第 0 位是 "No Event"；没有掩码的点位始终存在。
 EVENT_BITS: dict[str, dict[str, int]] = {
     "dam": {"ARC Frigate": 16, "Prospecting Probes": 1, "Harvester": 2, "Uncovered Caches": 3,

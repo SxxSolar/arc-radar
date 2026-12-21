@@ -54,7 +54,7 @@ DEFAULTS: dict = {
     "label_priority": 2,
     "show_datamined": True,
     "use_cn_schedule": True,
-    # 拿不到排期时假定正在进行的事件名（MetaForge 名称）
+    # 拿不到排期时假定正在进行的事件名（规范名）
     "events": [],
     # 种类 -> 开/关；未列出的种类用 names.KINDS 的默认值
     "kinds": {},

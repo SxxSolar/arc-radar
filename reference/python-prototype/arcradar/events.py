@@ -24,13 +24,11 @@ HEADERS = {
 }
 REFRESH_S = 60.0
 
-# 国服 mapId -> MetaForge 地图 id
 CN_MAPS = {
     "TheDam": "dam", "Spaceport": "spaceport", "BuriedCity": "buried-city",
     "TheBlueGate": "blue-gate", "MountainCompound": "stella-montis",
     "RivenTides": "riven-tides", "UnknownDestination": "riven-tides",
 }
-# 国服 eventNameEn -> MetaForge 事件名（国服列表用的是自己的英文名）
 CN_EVENTS = {
     "Wind Storm": "Hurricane", "Huskus Pocus": "Husk Graveyard",
     "Landing Probes": "Prospecting Probes", "Harvest Season": "Lush Blooms",
@@ -72,7 +70,6 @@ def schedule() -> dict | None:
 
 
 def active(map_id: str, now_ms: float | None = None) -> tuple[set[str], list[str]]:
-    """在 `map_id` 上正在进行的事件：(MetaForge 事件名, 没有 MetaForge 对应名的国服名)。"""
     d = schedule()
     if not d:
         return set(), []

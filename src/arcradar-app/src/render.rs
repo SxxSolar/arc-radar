@@ -3,7 +3,7 @@
 //! 纯逻辑：不涉及 Win32、OpenCV 与 I/O。相同输入总是得到相等的场景，这正是画面没有任何变化时
 //! 叠加层可以跳过呈现的原因。
 //!
-//! 点位数据 © MetaForge — <https://metaforge.app/arc-raiders>
+//! 点位数据：随数据包分发的国服点位。
 
 use arcradar_core::config::Config;
 use arcradar_core::events::{self, Schedule, Source};
@@ -54,7 +54,7 @@ pub struct SceneInput<'a> {
     pub transform: &'a Similarity,
     /// 世界坐标 → 该参考图的像素坐标。
     pub geo: &'a Geo,
-    /// MetaForge 地图 id，例如 `dam`。
+    /// 地图 id，例如 `dam`。
     pub map: &'a str,
     pub layer: u32,
     pub set: Option<&'a MarkerSet>,
@@ -301,8 +301,19 @@ fn tooltip(input: &SceneInput<'_>, cells: &[markers::Cell], set: &MarkerSet, pan
     if let Some(mask) = row.mask {
         lines.push(event_text(mask, input.map));
     }
+    // 区域是一个物件，它的候选位置是同一个东西可能出现的几个地方，不是几个东西：写「候选位置」，
+    // 不写「点位」。非区域单元则是同种类的几个独立物件。
     if cell.count > 1 {
-        lines.push(format!("共 {} 个点位", cell.count));
+        if cell.zone.is_some() {
+            lines.push(format!("{count} 个候选位置", count = cell.count));
+        } else {
+            lines.push(format!("共 {} 个点位", cell.count));
+        }
+    }
+    // 被这个徽标挡住的别的东西：别的区域、别的种类的行。数字不把它们算进去（混在一起的
+    // 总数没有意义），但它们确实在这里，不写出来玩家无从知道徽标后面还有东西。
+    if cell.others > 0 {
+        lines.push(format!("同格另有 {} 个其他标记", cell.others));
     }
 
     let size = TEXT_SIZE as f32 * scale;
@@ -495,7 +506,10 @@ pub fn build(input: &SceneInput<'_>) -> SceneOutput {
             },
             alpha,
         });
-        if cell.count > 1 {
+        // 区域不戴数量圆点：区域是一个物件，它的候选位置是同一个东西可能出现的几个地方，画一个
+        // 图标就是它该有的样子；候选位置数写在提示框里。非区域单元里的同种类行才是几个独立
+        // 物件，数字说的是「这里有几个」。
+        if cell.count > 1 && cell.zone.is_none() {
             // 数量数字放在徽标右下角的圆点上，圆点宽度按数字所需而定。
             let text = format!("{}", cell.count);
             let ts = (COUNT_TEXT * scale) as f32;
@@ -537,6 +551,9 @@ pub fn build(input: &SceneInput<'_>) -> SceneOutput {
 
     out.scene = Scene {
         panels: boxes.iter().map(|b| panel_of(b, 0.90, scale as f32)).collect(),
+        // 范围圈不再画：没有一个来源能说「这就是刷新范围」，理由写在
+        // `arcradar_core::zones` 的模块文档里。刷新区域仍然把它的候选位置归并成中心一个标记，
+        // 候选位置数写在提示框里。
         strokes: Vec::new(),
         sprites,
         texts: {
@@ -1337,20 +1354,20 @@ mod tests {
     }
 
     #[test]
-    fn two_markers_in_one_cell_are_one_badge_with_a_count_on_its_dot() {
+    fn two_markers_in_one_cell_are_one_badge() {
         let f = fixture();
         let out = build(&f.input());
-        // 行 a 和 b 共用一个 52 px 的格子；由优先级较低的那个（保险柜，2）代表。
+        // 行 a（保险柜，优先级 2）与行 b（武器箱，3）共用一个 52 px 的格子；由优先级较低的
+        // 那个代表它。种类不同，所以不戴数量圆点 —— 数字只数与代表行同一种东西的行。
         let in_cell: Vec<&Sprite> = out
             .scene
             .sprites
             .iter()
             .filter(|s| (s.x - 1000.0).abs() <= 16.0 && (s.y - 500.0).abs() <= 16.0)
             .collect();
-        assert_eq!(in_cell.len(), 2, "{:?}", out.scene.sprites);
+        assert_eq!(in_cell.len(), 1, "{:?}", out.scene.sprites);
         assert_eq!(in_cell.iter().filter(|s| s.shape == Shape::Disc).count(), 1);
-        assert_eq!(in_cell.iter().filter(|s| s.shape == Shape::Dot).count(), 1);
-        assert!(has(&lines_of(&f.input()), "2"));
+        assert_eq!(in_cell.iter().filter(|s| s.shape == Shape::Dot).count(), 0, "种类不同不戴数量");
         // 只装一个点位的格子没有圆点也没有数量。
         let alone: Vec<&Sprite> = out
             .scene
@@ -1359,6 +1376,31 @@ mod tests {
             .filter(|s| (s.x - 1100.0).abs() <= 16.0 && (s.y - 500.0).abs() <= 16.0)
             .collect();
         assert_eq!(alone.len(), 1);
+    }
+
+    /// 同种类的两行落在同一个单元里时戴数量圆点。
+    ///
+    /// 共享夹具里没有这样一对（行 i 被图例标题挡住、j 独占一格、m 与 n 落进不同的格子），
+    /// 所以这里自建一个集合：两行保险柜相距 5 px，在 52 px 的格子里。
+    #[test]
+    fn two_rows_of_one_kind_in_a_cell_wear_a_count() {
+        let f = fixture();
+        let text = r#"{"map":"dam","fetched":1796928904.0,"pack_version":1,"rows":[
+          {"id":"a","lat":500.0,"lng":1000.0,"category":"containers","subcategory":"security_breach"},
+          {"id":"b","lat":500.0,"lng":1005.0,"category":"containers","subcategory":"security_breach"}]}"#;
+        let set = MarkerSet::from_json(text, &f.kinds).expect("rows parse");
+        let mut input = f.input();
+        input.set = Some(&set);
+        let out = build(&input);
+        let in_cell: Vec<&Sprite> = out
+            .scene
+            .sprites
+            .iter()
+            .filter(|s| (s.x - 1000.0).abs() <= 26.0 && (s.y - 500.0).abs() <= 26.0)
+            .collect();
+        assert_eq!(in_cell.iter().filter(|s| s.shape == Shape::Disc).count(), 1, "{:?}", out.scene.sprites);
+        assert_eq!(in_cell.iter().filter(|s| s.shape == Shape::Dot).count(), 1, "同种类的两行戴数量");
+        assert!(has(&lines_of(&input), "2"), "{:?}", lines_of(&input));
     }
 
     #[test]
@@ -1477,7 +1519,8 @@ mod tests {
         assert!(has(&lines, "保险柜"));
         assert!(has(&lines, "金库"));
         assert!(has(&lines, "战利品：Vault"));
-        assert!(has(&lines, "共 2 个点位"));
+        // 同一格里的行 b 是武器箱（另一种类），不计入这个保险柜的数字。
+        assert!(!lines.iter().any(|l| l.starts_with("共 ")), "{lines:?}");
         // 行 c：出口有名称但没有战利品区域。
         input.mouse = Some((1000.0, 400.0));
         let lines = lines_of(&input);
@@ -1520,9 +1563,13 @@ mod tests {
     fn the_tooltip_is_drawn_over_the_markers_it_lands_on() {
         // (1000, 500) 的保险柜：它的提示框在光标旁边打开，鼠标放在它的左上方，让提示框落在徽标
         // 上。提示框进入叠加层在精灵之后绘制的那一层，所以徽标盖不住它。
+        //
+        // 鼠标要够近才悬停得到（徽标半径 16/2 + 4 = 12 个参考像素，scale 2 下是 24 px），而提示框
+        // 从光标右下方 14/18 个参考像素处打开，所以 y 要略小于 482 —— 否则提示框的上边缘正好落在
+        // 徽标判定框的下边缘上，交集为空。
         let f = fixture();
         let mut input = f.input();
-        input.mouse = Some((988.0, 482.0));
+        input.mouse = Some((988.0, 480.0));
         let out = build(&input);
         let tip = out.scene.over_panels.last().expect("the tooltip");
         let tip_rect = Rect::new(tip.x0 as i32, tip.y0 as i32, tip.x1 as i32, tip.y1 as i32);
@@ -1835,7 +1882,7 @@ mod tests {
             "upcoming":[]}}"#;
         let live = Schedule::parse(body, 0.0).expect("schedule parses");
         assert_eq!(mode_tag("dam", Some(&live), 1000, 50), ("夜间奇袭".to_string(), "专属点位 50 个".to_string(), true));
-        // 正在进行、但公开数据里没有对应点位的事件。
+        // 正在进行、但没有对应点位的事件。
         assert_eq!(mode_tag("dam", Some(&live), 1000, 0), ("夜间奇袭".to_string(), "无专属点位".to_string(), false));
         // 另一张地图：那里没有正在进行的事件，而且该事件已经结束。
         assert_eq!(mode_tag("blue-gate", Some(&live), 1000, 0), ("常驻".to_string(), "无专属点位".to_string(), false));
@@ -1878,4 +1925,5 @@ mod tests {
         // 没读到名称：排期照旧行事。
         assert_eq!(mode_tag_named(None, "dam", Some(&live), 1000, 0).0, "夜间奇袭");
     }
+
 }

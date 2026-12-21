@@ -13,12 +13,11 @@
     ref/<map>_<layer>_<spec>.json       参考图元数据
     ref/<map>_<layer>_<spec>.jpg        参考图灰度（JPEG q92），仅供跟踪使用
     ref/<map>_<layer>_<spec>.feat       ARF1：u32 N、N*2 个 f32 关键点、N*128 个 f32 描述子
-    markers/<map>.json                  该图的点位，只保留程序会读的字段
-
+    
 `<spec>` 取 `detail`（可玩区域加边距，细节最高）或 `whole`（整幅图，覆盖边缘）。
 特征在写 JPEG *之前* 的灰度图上计算，运行时缓存的特征必须与它一致。
 
-地图数据 (c) MetaForge - https://metaforge.app/arc-raiders
+地图几何取自公开瓦片；点位数据为国服点位。
 """
 from __future__ import annotations
 
@@ -42,12 +41,8 @@ from arcradar.align import REF_FEATURES, _sift  # noqa: E402
 from arcradar.maps import MAPS  # noqa: E402
 
 PACK_VERSION = 1
-ATTRIBUTION = "Map data © MetaForge — https://metaforge.app/arc-raiders"
-MARKERS_URL = "https://metaforge.app/api/game-map-data?tableID=arc_map_data&mapID="
-UA = "arc-radar/0.1 (screen-only overlay; +https://metaforge.app/arc-raiders)"
+ATTRIBUTION = "地图几何取自公开瓦片；点位数据为国服点位"
 SPECS = {"detail": "hi", "whole": "full"}
-MARKER_FIELDS = ("id", "lat", "lng", "zlayers", "category", "subcategory", "instanceName",
-                 "eventConditionMask", "lootAreas", "added_by")
 IN_SCOPE = ("containers", "locations", "nature", "events")
 MIN_FEATURES = 200
 # 引擎的跟踪锚点：与 track.rs 里 `Anchor::new` 的调用和参数完全相同。
@@ -119,15 +114,6 @@ def build_reference(map_id: str, layer: int, spec: str, out: Path) -> dict:
     return {key: float(stitch.seams)}
 
 
-def fetch_markers(map_id: str) -> list[dict]:
-    req = urllib.request.Request(MARKERS_URL + map_id, headers={"user-agent": UA})
-    with urllib.request.urlopen(req, timeout=120) as r:
-        rows = json.load(r)["allData"]
-    if not rows:
-        raise RuntimeError(f"{map_id}: the marker API returned no rows")
-    return [{k: row.get(k) for k in MARKER_FIELDS} for row in rows]
-
-
 def parse_kinds(path: Path) -> list[dict]:
     """docs/KINDS.md 的四张表：subcategory、中文名、优先级、默认、颜色。"""
     kinds: list[dict] = []
@@ -157,7 +143,6 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default="data", help="output directory (default: data)")
     ap.add_argument("--maps", default="", help="comma-separated map ids; default: every map")
-    ap.add_argument("--skip-markers", action="store_true", help="reuse markers/<map>.json already in --out")
     ap.add_argument("--skip-refs", action="store_true", help="reuse ref/* already in --out")
     args = ap.parse_args()
 
@@ -188,24 +173,16 @@ def main() -> int:
                 log(f"reference {key}")
                 seams.update(build_reference(map_id, layer, spec, out / "ref"))
 
-    (out / "markers").mkdir(parents=True, exist_ok=True)
-    marker_counts: dict[str, int] = {}
-    for map_id in wanted:
-        dst = out / "markers" / f"{map_id}.json"
-        if args.skip_markers and dst.exists():
-            rows = json.loads(dst.read_text(encoding="utf-8"))["rows"]
-        else:
-            log(f"markers {map_id}")
-            rows = fetch_markers(map_id)
-            dst.write_text(json.dumps({"map": map_id, "fetched": time.time(), "pack_version": PACK_VERSION,
-                                       "rows": rows}, ensure_ascii=False), encoding="utf-8")
-        marker_counts[map_id] = len(rows)
-        log(f"  {map_id}: {len(rows)} rows")
-
+    # 清单只列随包分发的文件。cn-raw 是生成工具的中间产物，两个打包脚本都排除它，
+    # 清单里也不能有它 —— 否则清单会引用 zip 里不存在的文件。
     files = []
     for p in sorted(out.rglob("*")):
-        if p.is_file() and p.name != "manifest.json":
-            files.append({"path": p.relative_to(out).as_posix(), "bytes": p.stat().st_size, "sha256": sha256(p)})
+        if not p.is_file() or p.name == "manifest.json":
+            continue
+        rel = p.relative_to(out).as_posix()
+        if rel.startswith("cn-raw/"):
+            continue
+        files.append({"path": rel, "bytes": p.stat().st_size, "sha256": sha256(p)})
     manifest = {
         "version": PACK_VERSION,
         "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -219,8 +196,7 @@ def main() -> int:
     }
     (out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
     total = sum(f["bytes"] for f in files)
-    log(f"pack written: {len(files)} files, {total / 1e6:.1f} MB, "
-        f"{sum(marker_counts.values())} markers over {len(wanted)} maps")
+    log(f"pack written: {len(files)} files, {total / 1e6:.1f} MB, {len(wanted)} maps")
     return 0
 
 

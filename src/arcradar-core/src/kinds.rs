@@ -272,6 +272,28 @@ impl KindTable {
     pub fn in_scope(category: &str) -> bool {
         IN_SCOPE.contains(&category)
     }
+
+    /// 本表种类 id 的指纹：按表序的 `(category, subcategory)` 序列的 FNV-1a 32 位哈希。
+    ///
+    /// 种类 id 就是下标，所以只有这个序列决定 id 的含义；中文名、优先级、默认开关与
+    /// 颜色都不参与 —— 改它们不会让已写出的文件失效。`tools/cn_format.py` 用同样的算法把
+    /// 指纹写进 `.cn` 的文件头，程序读入时比对：种类表增删或换序之后，旧的 `.cn` 会
+    /// 静默指向错误的种类，那必须报错而不是画错。
+    pub fn id_fingerprint(&self) -> u32 {
+        let mut h: u32 = 0x811C_9DC5;
+        for k in &self.kinds {
+            let bytes = k
+                .category
+                .bytes()
+                .chain(std::iter::once(0u8))
+                .chain(k.subcategory.bytes())
+                .chain(std::iter::once(0u8));
+            for b in bytes {
+                h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+            }
+        }
+        h
+    }
 }
 
 #[cfg(test)]
@@ -423,6 +445,41 @@ mod tests {
                 r#"[{"category":"nature","subcategory":"moss","zh":"苔藓","priority":10,"default":false,"color":"green"}]"#
             )
             .is_err()
+        );
+    }
+
+    /// 指纹与 `tools/cn_format.py` 的 `id_fingerprint` 逐字节相同。
+    ///
+    /// 这个值由 Python 侧对 `data/kinds.json`（83 种）算出：两边任何一处改了算法，
+    /// 已打包的 `.cn` 都会被判为「按另一张种类表写的」而全部拒绝。
+    #[test]
+    fn the_fingerprint_matches_the_packers() {
+        assert_eq!(KindTable::builtin().id_fingerprint(), 0x12ef_18d5);
+    }
+
+    /// 指纹只覆盖 `(category, subcategory)` 序列：改名、改色、改优先级都不改它，
+    /// 换序或增删才改。
+    #[test]
+    fn the_fingerprint_covers_only_the_id_sequence() {
+        let table = KindTable::builtin();
+        let text = table.to_json();
+        let renamed = text
+            .replacen("\"zh\": \"弹药箱\"", "\"zh\": \"改过的名字\"", 1)
+            .replacen("\"priority\": 5", "\"priority\": 9", 1);
+        assert_ne!(renamed, text, "测试前提：内置表里确实有这两个值");
+        assert_eq!(
+            KindTable::from_json(&renamed).expect("parse").id_fingerprint(),
+            table.id_fingerprint()
+        );
+
+        // 换序会改指纹。
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&text).expect("json");
+        let mut swapped = rows.clone();
+        swapped.swap(0, 1);
+        let swapped = serde_json::to_string(&swapped).expect("json");
+        assert_ne!(
+            KindTable::from_json(&swapped).expect("parse").id_fingerprint(),
+            table.id_fingerprint()
         );
     }
 

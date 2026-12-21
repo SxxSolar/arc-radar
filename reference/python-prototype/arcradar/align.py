@@ -1,6 +1,6 @@
 """用 SIFT 特征匹配把屏幕画面对齐到参考地图。
 
-游戏内地图与 MetaForge 提供的是同一份底图的正北向上渲染，所以变换是相似变换
+游戏内地图与 公开瓦片提供的是同一份底图的正北向上渲染，所以变换是相似变换
 （缩放 + 平移）。同时在内点上拟合一个完整仿射变换，仅在地图沿某一轴明显被拉伸时使用。
 每张参考图的特征只计算一次并缓存。
 
@@ -97,7 +97,7 @@ class Reference:
         return ix / self.scale + self.ox, iy / self.scale + self.oy
 
     def marker_px(self, lat: float, lng: float) -> tuple[float, float]:
-        """MetaForge 世界坐标 -> 参考图像素。"""
+        """参考图世界坐标 -> 参考图像素。"""
         return self.world_to_img(*self.map.to_px(lat, lng, self.z))
 
     def inside(self, ix: float, iy: float, pad: float = 4.0) -> bool:

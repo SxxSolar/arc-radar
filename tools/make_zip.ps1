@@ -12,7 +12,7 @@
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File tools\make_zip.ps1
-    powershell -ExecutionPolicy Bypass -File tools\make_zip.ps1 -Out dist\ArcRadar-0.1.0.zip
+    powershell -ExecutionPolicy Bypass -File tools\make_zip.ps1 -Out dist\ArcRadar-0.2.0.zip
 #>
 [CmdletBinding()]
 param(
@@ -56,6 +56,10 @@ try {
     New-Item -ItemType Directory -Path $folder | Out-Null
     Copy-Item -LiteralPath $exe -Destination (Join-Path $folder "arcradar-app.exe")
     Copy-Item -LiteralPath $data -Destination (Join-Path $folder "data") -Recurse
+    # cn-raw 是生成工具的中间产物，程序不读它，
+    # 随包分发等于把国服点位原样送出去。
+    $raw = Join-Path $folder "data\cn-raw"
+    if (Test-Path -LiteralPath $raw) { Remove-Item -LiteralPath $raw -Recurse -Force }
     # 说明是中文文本：带上字节序标记，任何记事本都能正确打开。
     $text = Get-Content -LiteralPath $note -Raw -Encoding UTF8
     [System.IO.File]::WriteAllText((Join-Path $folder "README.txt"), $text, (New-Object System.Text.UTF8Encoding $true))

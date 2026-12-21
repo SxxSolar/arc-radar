@@ -8,7 +8,7 @@
           较粗略，覆盖边缘。
 
 拼接出的图像以*图像像素*为单位，它是点位所用的 zoom-z 世界像素的 ``scale`` 倍
-（MetaForge 对部分地图提供双倍分辨率瓦片：256 像素的槽位给 512 像素的图）。
+（瓦片服务对部分地图提供双倍分辨率：256 像素的槽位给 512 像素的图）。
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ import numpy as np
 
 from .maps import MapDef
 
-UA = "arc-radar/0.1 (screen-only overlay; +https://metaforge.app/arc-raiders)"
+UA = "arc-radar/0.1 (screen-only overlay)"
 CACHE = Path(__file__).resolve().parent.parent / "cache"
 MARGIN = 0.15          # `hi` 参考图每侧留出的边距，占可玩范围的比例
 MAX_WIDTH = 4200       # 参考图宽度上限，限制内存与 SIFT 耗时

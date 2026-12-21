@@ -4,7 +4,7 @@
 //! 两个自由文本字段是本集合字符串表的索引。
 //! 这里不缓存任何屏幕位置 —— 一行总是按当前锁定的那张参考图的几何来投影。
 //!
-//! 标记数据 © MetaForge — <https://metaforge.app/arc-raiders>
+//! 点位数据：随数据包分发的国服点位。
 
 use std::collections::HashMap;
 
@@ -22,7 +22,7 @@ pub const NONE: u32 = u32::MAX;
 /// 一个标记。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Row {
-    /// 公开数据给出的世界坐标（y 向南，x 向东）。
+    /// 参考图世界坐标（y 向南，x 向东）。
     pub lat: f64,
     pub lng: f64,
     /// 图层位掩码；行没有给出时为 [`u32::MAX`]（所有图层）。
@@ -32,7 +32,7 @@ pub struct Row {
     /// `eventConditionMask`。行没有给出时为 `None`，表示始终存在；`Some(0)` 是一个
     /// 不指向任何事件的真实掩码。
     pub mask: Option<u64>,
-    /// 批量（数据挖掘）标记：`added_by == "MetaForge"`。
+    /// 批量标记：来源标记为批量导出的行，未经玩家逐个核对。
     pub bulk: bool,
     /// [`MarkerSet::strings`] 中的 `instanceName`，或 [`NONE`]。
     pub name: u32,
@@ -53,9 +53,20 @@ pub struct MarkerSet {
     /// 本图各区域种类的刷新区域，以及哪些行是哪个区域的候选位置：区域种类的行画在
     /// 其区域中心，一个区域就是一个标记。
     pub zones: Zones,
+    /// 国服刷新体积（[`CnVolume`]）：关卡里 spawner 的候选位置点云包络。外部点位没有这一项，
+    /// 所以只有 [`MarkerSet::from_cn`] 会填它。
+    pub cn_volumes: Vec<CnVolume>,
 }
 
 impl MarkerSet {
+    /// 一张地图的空集合：没有行、没有区域、没有体积。
+    ///
+    /// 用途是把 [`MarkerSet::from_cn`] 读到的国服行并进来（[`MarkerSet::extend_cn`]），让区域表
+    /// 按纯国服数据重算 —— 区域归属依赖全量行，而 `from_cn` 自己不建区域表。
+    pub fn empty(map: &str) -> Self {
+        Self { map: map.to_string(), ..Self::default() }
+    }
+
     /// 解析数据包或缓存文件。只保留有文档的字段；
     /// `(category, subcategory)` 不是范围内种类（`quests`、`arc` 等）的行会被丢弃，
     /// 所以行下标就是 `select` 返回的那些。
@@ -70,6 +81,7 @@ impl MarkerSet {
             rows: Vec::with_capacity(rows.len()),
             strings: Vec::new(),
             zones: Zones::default(),
+            cn_volumes: Vec::new(),
         };
         let mut ids: HashMap<&str, u32> = HashMap::new();
         for (i, r) in rows.iter().enumerate() {
@@ -115,6 +127,239 @@ impl MarkerSet {
     }
 }
 
+/// 国服点位文件 `cn/<map>.cn` 的格式版本；与 `tools/cn_format.py` 的 `FORMAT` 一致。
+pub const CN_FORMAT: u32 = 7;
+/// 坐标量化格（世界单位）。文件里存的是量化后的整数。
+const CN_QUANT: f64 = 0.25;
+/// 量化整数与种类 / 掩码 / 图层 / 体积的异或键。
+const CN_KEY: u32 = 0x5A3C_9E71;
+
+/// 一条国服刷新体积：关卡里一个 spawner 的真实刷新范围。
+///
+/// 这是 `ActorSpawnerComponent.PlacementPointList` 的点云包络 —— 关卡数据里就有的事实，
+/// 不是聚类结果。半径单位是世界单位（1 世界单位约 0.09–0.47 米，随图而异，见
+/// `tools/cn_format.py` 的 `QUANT` 换算），不是米。
+///
+/// 体积并不比聚类「小一个量级」：同一张图上同一种类两者同量级（太空港 `raider_cache`
+/// 聚类中位 35.4、体积 31.8 世界单位）。体积优先的理由是**语义**：它就是关卡里那个
+/// spawner 的真实刷新范围，不依赖 `AREAS` 里公布的区域数是否仍然准确。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CnVolume {
+    /// 中心的世界坐标 `(lat, lng)`。
+    pub centre: (f64, f64),
+    /// 半径，世界单位。
+    pub radius: f64,
+    /// 种类表下标。
+    pub kind: u16,
+}
+
+impl MarkerSet {
+    /// 解析国服点位文件 `cn/<map>.cn`。
+    ///
+    /// 与 [`MarkerSet::from_json`] 同一套 `Row`：坐标已是参考图世界坐标，种类是
+    /// 种类表下标。文件是 16 字节明文头（格式、行数、体积数、种类表指纹），然后是每行
+    /// 5 个小端 u32（量化 lat、lng、种类、事件掩码、图层掩码），再是每个体积 4 个小端
+    /// u32（量化 lat、lng、半径、种类）；行与体积全部与 [`CN_KEY`] 异或。
+    ///
+    /// 事件掩码由打包器写入，位下标取自 [`crate::events::event_bits`]，按同一规则判定
+    /// 事件可见性。位号**按图查**：`Matriarch` 在 dam
+    /// 是第 8 位、在 spaceport 与 blue-gate 是第 10 位，spaceport 的第 8 位是
+    /// `Electromagnetic Storm` —— 用全局表会把点位挂到错的事件上。没有位可映射的事件
+    /// （国服独有事件）写 1（常驻），因为叫不出名字的事件不能让点位消失。
+    ///
+    /// 种类 id 就是种类表里的下标，所以文件头带上写它时那张表的指纹
+    /// （[`KindTable::id_fingerprint`]）：种类表增删或换序之后，旧的 `.cn` 会静默指向
+    /// 错误的种类，这里必须报错，而不是把点位画成别的种类。
+    ///
+    /// 返回的集合没有区域表：区域归属依赖合并后的全量行，由 [`MarkerSet::extend_cn`]
+    /// 重算。
+    pub fn from_cn(bytes: &[u8], map: &str, kinds: &KindTable) -> Result<Self, String> {
+        let mut r = CnReader { bytes, pos: 0 };
+        let format = r.u32()?;
+        if format != CN_FORMAT {
+            return Err(format!("国服点位文件格式 {format}，本程序读 {CN_FORMAT}"));
+        }
+        let count = r.u32()? as usize;
+        let volume_count = r.u32()? as usize;
+        let fingerprint = r.u32()?;
+        let expected = kinds.id_fingerprint();
+        if fingerprint != expected {
+            return Err(format!(
+                "国服点位文件是按另一张种类表写的（指纹 {fingerprint:08x}，当前 {expected:08x}），\
+                 种类下标会错位；请用当前种类表重新生成该文件"
+            ));
+        }
+        let mut set = Self {
+            map: map.to_string(),
+            fetched: 0.0,
+            pack_version: CN_FORMAT,
+            rows: Vec::with_capacity(count),
+            strings: Vec::new(),
+            zones: Zones::default(),
+            cn_volumes: Vec::new(),
+        };
+        for i in 0..count {
+            let lat = r.u32()? ^ CN_KEY;
+            let lng = r.u32()? ^ CN_KEY;
+            let kind = (r.u32()? ^ CN_KEY) as u16;
+            let mask = (r.u32()? ^ CN_KEY) as u64;
+            let layers = r.u32()? ^ CN_KEY;
+            if kinds.get(kind).is_none() {
+                return Err(format!("国服点位第 {i} 行的种类 {kind} 不在种类表里"));
+            }
+            if layers == 0 {
+                return Err(format!("国服点位第 {i} 行没有任何图层"));
+            }
+            if mask == 0 {
+                return Err(format!("国服点位第 {i} 行的掩码为 0（会被永远隐藏）"));
+            }
+            set.rows.push(Row {
+                lat: f64::from(lat) * CN_QUANT,
+                lng: f64::from(lng) * CN_QUANT,
+                layers,
+                kind,
+                mask: Some(mask),
+                bulk: false,
+                name: NONE,
+                loot: NONE,
+            });
+        }
+        for i in 0..volume_count {
+            let lat = r.u32()? ^ CN_KEY;
+            let lng = r.u32()? ^ CN_KEY;
+            let radius = r.u32()? ^ CN_KEY;
+            let kind = (r.u32()? ^ CN_KEY) as u16;
+            if kinds.get(kind).is_none() {
+                return Err(format!("国服体积第 {i} 个的种类 {kind} 不在种类表里"));
+            }
+            if radius == 0 {
+                return Err(format!("国服体积第 {i} 个的半径为 0"));
+            }
+            set.cn_volumes.push(CnVolume {
+                centre: (f64::from(lat) * CN_QUANT, f64::from(lng) * CN_QUANT),
+                radius: f64::from(radius) * CN_QUANT,
+                kind,
+            });
+        }
+        Ok(set)
+    }
+
+    /// 把国服点位并进本集合，并重算区域表。
+    ///
+    /// 先对合并后的全部行做 [`zones::zones`]，再用文件里的真实体积（[`CnVolume`]）**改写**
+    /// 区域：每个体积把落在它半径内、种类相同的行收进一个区域，
+    /// 中心与半径取体积自己的值；这些行原先所属的聚类区域随之失去全部成员而被丢弃。
+    ///
+    /// 两种区域的关系是「体积优先」而不是「各管一半」：
+    ///
+    /// - 行若照旧聚类，区域是聚类包络：它的形状由 `AREAS` 里的区域数决定，而那个数
+    ///   是外部来源的普通回合刷新点数，与关卡实际摆的 spawner 未必一致。体积是关卡里
+    ///   的事实，直接采用。
+    /// - 国服行若不参与聚类，就会变成一堆半径 0 的独立区域（实测蓝门 832 个），画回原始
+    ///   位置、与聚类出来的标记重复。
+    ///
+    /// 没有体积的种类（单点容器等）保持聚类结果不变；体积收不到的国服行也留在聚类里。
+    pub fn extend_cn(&mut self, cn: MarkerSet, kinds: &KindTable) {
+        self.rows.extend(cn.rows);
+        let mut zones = zones::zones(self, kinds);
+
+        // 每个体积一个区域：行按「种类相同且落在半径内」归属，先到先得（体积互不重叠时
+        // 与最近体积等价；重叠时取序号小的，结果确定）。
+        let mut claimed = vec![false; self.rows.len()];
+        let mut volume_zones: Vec<zones::Zone> = Vec::new();
+        for volume in &cn.cn_volumes {
+            let id = volume_zones.len() as u32;
+            let mut members = 0u32;
+            for (i, row) in self.rows.iter().enumerate() {
+                if claimed[i] || row.kind != volume.kind {
+                    continue;
+                }
+                let d = (row.lat - volume.centre.0).hypot(row.lng - volume.centre.1);
+                if d <= volume.radius {
+                    claimed[i] = true;
+                    zones.of_row[i] = Some(id);
+                    members += 1;
+                }
+            }
+            if members > 0 {
+                volume_zones.push(zones::Zone {
+                    centre: volume.centre,
+                    radius: volume.radius,
+                    rows: members,
+                });
+            }
+        }
+
+        // 仍被聚类区域拥有的行：按原区域分组，**按剩下的成员重算中心与半径**。
+        //
+        // 不能沿用原来的中心与半径：体积收走一个区域的大部分行之后，剩下的几行可能离原
+        // 中心很远 —— 沿用就会留下一个中心落在已被收走位置上的区域：半径按原成员算，
+        // 而剩下的成员一个都不在里面。
+        let mut members: Vec<Vec<usize>> = vec![Vec::new(); zones.areas.len()];
+        for i in 0..self.rows.len() {
+            if claimed[i] {
+                continue;
+            }
+            if let Some(old) = zones.of_row[i] {
+                members[old as usize].push(i);
+            }
+        }
+        let mut kept: Vec<zones::Zone> = Vec::new();
+        let mut remap: Vec<Option<u32>> = vec![None; zones.areas.len()];
+        for (old, idxs) in members.iter().enumerate() {
+            if idxs.is_empty() {
+                continue;
+            }
+            let new = volume_zones.len() as u32 + kept.len() as u32;
+            remap[old] = Some(new);
+            let (mut lat, mut lng) = (0.0, 0.0);
+            for &i in idxs {
+                lat += self.rows[i].lat;
+                lng += self.rows[i].lng;
+            }
+            let centre = (lat / idxs.len() as f64, lng / idxs.len() as f64);
+            let radius = idxs
+                .iter()
+                .map(|&i| (self.rows[i].lat - centre.0).hypot(self.rows[i].lng - centre.1))
+                .fold(0.0, f64::max);
+            kept.push(zones::Zone { centre, radius, rows: idxs.len() as u32 });
+        }
+        for i in 0..self.rows.len() {
+            if claimed[i] {
+                continue;
+            }
+            if let Some(old) = zones.of_row[i] {
+                zones.of_row[i] = remap[old as usize];
+            }
+        }
+        // `of_row` 里指向已丢弃区域的行都已被改写，所以不会出现悬空下标。
+        zones.areas = volume_zones;
+        zones.areas.extend(kept);
+        self.zones = zones;
+        self.cn_volumes = cn.cn_volumes;
+    }
+}
+
+/// 国服点位文件的小端读取器。
+struct CnReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl CnReader<'_> {
+    fn take(&mut self, n: usize) -> Result<&[u8], String> {
+        let end = self.pos.checked_add(n).ok_or("国服点位文件长度溢出")?;
+        let slice = self.bytes.get(self.pos..end).ok_or("国服点位文件被截断")?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+}
+
 fn intern<'a>(strings: &mut Vec<String>, ids: &mut HashMap<&'a str, u32>, text: &'a str) -> u32 {
     if text.is_empty() {
         return NONE;
@@ -128,7 +373,7 @@ fn intern<'a>(strings: &mut Vec<String>, ids: &mut HashMap<&'a str, u32>, text: 
     i
 }
 
-/// 一个画出的标记：代表其屏幕网格单元的那一行。
+/// 一个画出的标记：代表其屏幕网格单元的那一行，或代表整个刷新区域的那一行。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cell {
     /// [`MarkerSet::rows`] 的下标（也是 [`decimate`] 的 `screen` 切片的下标）。
@@ -136,8 +381,17 @@ pub struct Cell {
     pub x: f32,
     pub y: f32,
     pub kind: u16,
-    /// 落入该单元的行数，含代表行。
+    /// 落入该单元、且与代表行是**同一个东西**的行数，含代表行：同属一个区域的候选位置，
+    /// 或同种类的独立物件。
+    ///
+    /// 对区域单元，这个数是**该区域的候选位置数**：区域是一个对象，它的候选位置是同一个
+    /// 物件可能出现的几个地方，不是几个物件。
     pub count: u32,
+    /// 该单元里与代表行**不是同一个东西**的行数：别的区域、别的种类的行。
+    ///
+    /// 它们不计入 [`Cell::count`]，因为混在一起的总数对玩家没有意义 —— 但它们确实在这个
+    /// 单元里、确实被这个徽标挡住了。提示框要写明它，否则玩家无从知道徽标后面还有东西。
+    pub others: u32,
     /// 该单元是否带有仅因当前地图模式才出现在地图上的行：单元带有模式自带的标记，
     /// 不论它是否由这些行代表。
     ///
@@ -277,8 +531,7 @@ pub fn project(set: &MarkerSet, geo: &Geo, t: &Similarity, rows: &[u32], out: &m
 ///
 /// `screen` 为 `set` 的每一行各持有一个位置 —— `screen[i]` 就是 `set.rows[i]` 的位置 ——
 /// 非有限的位置表示该行未被选中，所以调用方把 [`project`] 的输出散布到一个稠密数组上。
-/// 于是 `Cell::row` 是 `set.rows` 里的行下标，
-/// `count` 统计该单元内被选中的行数。
+/// 于是 `Cell::row` 是 `set.rows` 里的行下标。
 ///
 /// 网格锚定在 `origin`，即已锁定参考图原点的屏幕位置，所以单元随地图一起移动，
 /// 拖动地图时标记保持在原来的单元里。固定在屏幕上的网格则会在标记上扫过，
@@ -291,8 +544,18 @@ pub fn project(set: &MarkerSet, geo: &Geo, t: &Similarity, rows: &[u32], out: &m
 /// 之间存活的是同样的单元）。单元按优先级、再按 y、再按 x 排序，`dropped` 统计上限
 /// 裁掉了多少。
 ///
-/// 一个区域无论有多少行落入该单元都只算一次：它的行是同一个对象的备选位置，
-/// 而不是多个对象。
+/// [`Cell::count`] 只数**与代表行是同一个东西**的行：
+///
+/// - 区域单元：同属该区域的候选位置 —— 区域是一个物件，它的候选位置是同一个东西可能
+///   出现的几个地方，不是几个物件。
+/// - 非区域单元：与代表行同种类的独立物件。
+///
+/// 同一单元里别的区域、别的种类的行不计入 [`Cell::count`]，而计入 [`Cell::others`]：
+/// 混在一起的总数对玩家没有意义（它既不是「这里有 N 个箱子」，也不是「这个箱子可能
+/// 出现在 N 个地方」），但那些行确实被这个徽标挡住了，提示框要写明它。
+///
+/// 渲染层据此决定画不画数量圆点：区域单元不画（一个图标就是它该有的样子，候选位置数
+/// 写在提示框里），非区域单元才画。
 ///
 /// `mode` 与 `screen` 一样，为 `set` 的每一行各持有一个标志：该行是否仅因当前地图
 /// 模式才出现在地图上。含有任何这类行的单元就属于该模式。
@@ -311,8 +574,8 @@ pub fn decimate(
         cell: Cell,
         priority: u8,
         to_centre: f64,
-        /// 行落入该单元的区域。
-        areas: Vec<u32>,
+        /// 落入该单元的每一行：`(区域, 种类)`。`count` 在代表行确定之后才算。
+        members: Vec<(Option<u32>, u16)>,
     }
     let mut cells: HashMap<(i32, i32), Best> = HashMap::new();
     for (i, (&(x, y), row)) in screen.iter().zip(&set.rows).enumerate() {
@@ -324,20 +587,13 @@ pub fn decimate(
         let (cx, cy) = (gx.floor() as i32, gy.floor() as i32);
         let to_centre = (gx - (cx as f64 + 0.5)).hypot(gy - (cy as f64 + 0.5)) * cell_px;
         let best = cells.entry((cx, cy)).or_insert(Best {
-            cell: Cell { row: i as u32, x, y, kind: row.kind, count: 0, mode: false, zone: None },
+            cell: Cell { row: i as u32, x, y, kind: row.kind, count: 0, others: 0, mode: false, zone: None },
             priority: u8::MAX,
             to_centre: f64::INFINITY,
-            areas: Vec::new(),
+            members: Vec::new(),
         });
         let zone = set.zones.of_row.get(i).copied().flatten();
-        match zone {
-            Some(area) if !best.areas.contains(&area) => {
-                best.areas.push(area);
-                best.cell.count += 1;
-            }
-            Some(_) => {}
-            None => best.cell.count += 1,
-        }
+        best.members.push((zone, row.kind));
         best.cell.mode |= mode.get(i).copied().unwrap_or(false);
         if kind.priority < best.priority || (kind.priority == best.priority && to_centre < best.to_centre) {
             best.cell.row = i as u32;
@@ -348,6 +604,21 @@ pub fn decimate(
             best.priority = kind.priority;
             best.to_centre = to_centre;
         }
+    }
+    // 数字只数**与代表行是同一个东西**的行：同属一个区域的候选位置，或同种类的独立物件。
+    // 一个单元里挤进别的区域、别的种类的行时，混在一起的总数对玩家没有意义 —— 它既不是
+    // 「这里有 N 个箱子」，也不是「这个箱子可能出现在 N 个地方」，所以那些行不计入 `count`。
+    //
+    // 但那些行确实被这个徽标挡住了，所以它们计入 `others`，提示框会写明「同格另有 N 个」。
+    for best in cells.values_mut() {
+        let (zone, kind) = (best.cell.zone, best.cell.kind);
+        let same = best
+            .members
+            .iter()
+            .filter(|(z, k)| *z == zone && (zone.is_some() || *k == kind))
+            .count();
+        best.cell.count = same as u32;
+        best.cell.others = (best.members.len() - same) as u32;
     }
     let mut out: Vec<(u8, Cell)> = cells
         .into_values()
@@ -620,20 +891,78 @@ mod tests {
         assert_eq!(
             cells,
             [
-                Cell { row: 0, x: 5.0, y: 5.0, kind: EXTRACTION, count: 2, mode: false, zone: None },
-                Cell { row: 6, x: 35.0, y: 15.0, kind: HATCH, count: 1, mode: false, zone: None },
-                Cell { row: 3, x: 25.0, y: 5.0, kind: BASE_CONTAINER, count: 1, mode: false, zone: None },
+                // 单元 (0,0) 里是撤离点与安全破口（种类不同）：数字只数撤离点自己，另一个记在 `others`。
+                Cell { row: 0, x: 5.0, y: 5.0, kind: EXTRACTION, count: 1, others: 1, mode: false, zone: None },
+                Cell { row: 6, x: 35.0, y: 15.0, kind: HATCH, count: 1, others: 0, mode: false, zone: None },
+                Cell { row: 3, x: 25.0, y: 5.0, kind: BASE_CONTAINER, count: 1, others: 0, mode: false, zone: None },
             ],
             "priority first, then position; rows that are not selected are not counted"
         );
 
-        // 同一单元内优先级相同：由离单元中心 (5, 5) 更近的行代表它。
+        // 同一单元内优先级相同：由离单元中心 (5, 5) 更近的行代表它。两个都是安全破口（种类 3），
+        // 所以数字仍是 2 —— 它们是同种类的两个独立物件。
         let tie = dense(&set, &[(1, 1.0, 1.0), (7, 8.0, 8.0)]);
         let cells = decimate(&set, &kinds, &tie, &[], &|_| true, 10.0, (0.0, 0.0), 100).cells;
-        assert_eq!(cells, [Cell { row: 7, x: 8.0, y: 8.0, kind: 3, count: 2, mode: false, zone: None }]);
+        assert_eq!(cells, [Cell { row: 7, x: 8.0, y: 8.0, kind: 3, count: 2, others: 0, mode: false, zone: None }]);
 
         let empty = decimate(&set, &kinds, &dense(&set, &[]), &[], &|_| true, 10.0, (0.0, 0.0), 100).cells;
         assert!(empty.is_empty());
+    }
+
+    /// 数字只数与代表行是同一个东西的行：同区域的候选位置，或同种类的独立物件。
+    ///
+    /// 这是对「数字把一个单元里的所有行都加起来」的回归：那样一个单元里挤进别的区域、别的
+    /// 种类的行时，徽章上的数字既不是「这里有 N 个箱子」，也不是「这个箱子可能出现在 N 个
+    /// 地方」。行一条都不隐藏 —— 它们仍在同一个单元里，只是不再混进那个数字。
+    #[test]
+    fn a_badge_counts_only_what_the_representative_is() {
+        let (kinds, mut set) = clustered_courier(21, (2000.0, 2000.0));
+        let kind = kinds.id_of("containers", "arc_courier").unwrap();
+        let cn = MarkerSet::from_cn(
+            &cn_bytes_with(&kinds, &[], &[(8000, 8000, 200, kind as u32)]),
+            "blue-gate",
+            &kinds,
+        )
+        .unwrap();
+        set.extend_cn(cn, &kinds);
+        // 区域 0 把 21 行全部收进一个区域，中心 (2000, 2000)。
+        let zone = set.zones.of_row[0].expect("行 0 属于某个区域");
+        let area = set.zones.areas[zone as usize];
+        // 投影到屏幕：每个成员都落在区域中心（`project` 把区域成员映射到区域中心）。
+        let geo = geo();
+        let t = Similarity { scale: 1.0, tx: 0.0, ty: 0.0 };
+        let mut screen = vec![(f32::NAN, f32::NAN); set.rows.len()];
+        for i in 0..set.rows.len() {
+            if set.zones.of_row[i] == Some(zone) {
+                let (ix, iy) = geo.world_to_image(area.centre.0, area.centre.1);
+                let (sx, sy) = t.to_screen(ix, iy);
+                screen[i] = (sx as f32, sy as f32);
+            }
+        }
+        // 一条别种类的无区域行落在同一个单元里。种类取 `base_container`（优先级 10，
+        // 比 arc_courier 的 8 低），所以代表行仍是区域里的那一行。
+        let other_kind = kinds.id_of("containers", "base_container").unwrap();
+        assert!(
+            kinds.get(other_kind).map(|k| k.priority).unwrap_or(0)
+                > kinds.get(kind).map(|k| k.priority).unwrap_or(0),
+            "前提：别种类的优先级更低，不会顶掉代表行"
+        );
+        set.rows.push(Row {
+            lat: area.centre.0,
+            lng: area.centre.1,
+            layers: u32::MAX,
+            kind: other_kind,
+            mask: None,
+            bulk: false,
+            name: NONE,
+            loot: NONE,
+        });
+        screen.push(screen[0]);
+        let cells = decimate(&set, &kinds, &screen, &[], &|_| true, 1e6, (0.0, 0.0), 100).cells;
+        assert_eq!(cells.len(), 1, "全部行落在同一个单元里");
+        assert_eq!(cells[0].zone, Some(zone), "代表行仍是区域里的那一行");
+        // 21 个同区域的候选位置计入，别种类那一行不计入。
+        assert_eq!(cells[0].count, 21, "数字只数同区域的候选位置：{}", cells[0].count);
     }
 
     #[test]
@@ -654,7 +983,7 @@ mod tests {
         // 两个保险箱相距 5 px：10 px 网格的一个单元，由靠右的那个代表。
         let screen = dense(&set, &[(1, 2.0, 5.0), (7, 7.0, 5.0)]);
         let before = decimate(&set, &kinds, &screen, &[], &|_| true, 10.0, (0.0, 0.0), 100).cells;
-        assert_eq!(before, [Cell { row: 7, x: 7.0, y: 5.0, kind: 3, count: 2, mode: false, zone: None }]);
+        assert_eq!(before, [Cell { row: 7, x: 7.0, y: 5.0, kind: 3, count: 2, others: 0, mode: false, zone: None }]);
 
         // 地图向右移动 5 px。固定在屏幕上的网格此时在两行之间有一条单元边界，
         // 两个都会画出。
@@ -665,7 +994,7 @@ mod tests {
         // 锚定在地图上，地图同样移动了 5 px：
         // 还是同一个单元、同一行，只是靠右了 5 px。
         let after = decimate(&set, &kinds, &moved, &[], &|_| true, 10.0, (5.0, 0.0), 100).cells;
-        assert_eq!(after, [Cell { row: 7, x: 12.0, y: 5.0, kind: 3, count: 2, mode: false, zone: None }]);
+        assert_eq!(after, [Cell { row: 7, x: 12.0, y: 5.0, kind: 3, count: 2, others: 0, mode: false, zone: None }]);
     }
 
     /// 寒潮正在进行且只打开了撤离点：第 2、5、12 行是模式自有的。
@@ -684,17 +1013,390 @@ mod tests {
             mode[row as usize] = own;
         }
         // 第 0 行（撤离点）与第 2 行（雪堆，模式自有）在同一单元：由撤离点代表它，
-        // 而该单元属于模式，因为其中一行是模式自有的。
+        // 而该单元属于模式，因为其中一行是模式自有的。两者种类不同，所以数字只数撤离点自己。
         let screen = dense(&set, &[(0, 5.0, 5.0), (2, 6.0, 6.0)]);
         let cells = decimate(&set, &kinds, &screen, &mode, &|_| true, 10.0, (0.0, 0.0), 100).cells;
-        assert_eq!(cells, [Cell { row: 0, x: 5.0, y: 5.0, kind: EXTRACTION, count: 2, mode: true, zone: None }]);
-        // 两个撤离点，没有模式自有的行：不属于模式。
+        assert_eq!(cells, [Cell { row: 0, x: 5.0, y: 5.0, kind: EXTRACTION, count: 1, others: 1, mode: true, zone: None }]);
+        // 撤离点与暗门（种类不同），没有模式自有的行：不属于模式，数字只数撤离点自己。
         let screen = dense(&set, &[(0, 5.0, 5.0), (6, 6.0, 6.0)]);
         let cells = decimate(&set, &kinds, &screen, &mode, &|_| true, 10.0, (0.0, 0.0), 100).cells;
-        assert_eq!(cells, [Cell { row: 0, x: 5.0, y: 5.0, kind: EXTRACTION, count: 2, mode: false, zone: None }]);
+        assert_eq!(cells, [Cell { row: 0, x: 5.0, y: 5.0, kind: EXTRACTION, count: 1, others: 1, mode: false, zone: None }]);
         // 未被选中的行的标志会被忽略：第 12 行不在这里的屏幕上。
         let screen = dense(&set, &[(12, 5.0, 5.0)]);
         let cells = decimate(&set, &kinds, &screen, &mode, &|_| true, 10.0, (0.0, 0.0), 100).cells;
-        assert_eq!(cells, [Cell { row: 12, x: 5.0, y: 5.0, kind: 5, count: 1, mode: true, zone: None }]);
+        assert_eq!(cells, [Cell { row: 12, x: 5.0, y: 5.0, kind: 5, count: 1, others: 0, mode: true, zone: None }]);
+    }
+
+    /// 国服点位文件的字节：明文头（`FORMAT`、行数、种类表指纹），
+    /// 然后每行五个异或的 u32（lat、lng、种类、事件掩码、图层掩码）。
+    /// `volumes` 是 `(lat, lng, 半径, 种类)`，单位与 `rows` 一样是量化过的整数。
+    fn cn_bytes_with(
+        kinds: &KindTable,
+        rows: &[(u32, u32, u32, u32, u32)],
+        volumes: &[(u32, u32, u32, u32)],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&CN_FORMAT.to_le_bytes());
+        out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(volumes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&kinds.id_fingerprint().to_le_bytes());
+        for &(lat, lng, kind, mask, layers) in rows {
+            for v in [lat, lng, kind, mask, layers] {
+                out.extend_from_slice(&(v ^ CN_KEY).to_le_bytes());
+            }
+        }
+        for &(lat, lng, radius, kind) in volumes {
+            for v in [lat, lng, radius, kind] {
+                out.extend_from_slice(&(v ^ CN_KEY).to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn cn_bytes(rows: &[(u32, u32, u32, u32, u32)]) -> Vec<u8> {
+        cn_bytes_with(&KindTable::from_json(KINDS).unwrap(), rows, &[])
+    }
+
+    /// 量化与异或都还原成 [`Row`]；坐标误差不超过一个量化格。
+    #[test]
+    fn cn_rows_decode() {
+        let kinds = KindTable::from_json(KINDS).unwrap();
+        let lat = (2000.0 / CN_QUANT) as u32;
+        let lng = (3000.0 / CN_QUANT) as u32;
+        let bytes = cn_bytes(&[(lat, lng, 0, 1, 1 << 1)]);
+        let set = MarkerSet::from_cn(&bytes, "dam", &kinds).unwrap();
+        assert_eq!(set.map, "dam");
+        assert_eq!(set.rows.len(), 1);
+        let row = set.rows[0];
+        assert!((row.lat - 2000.0).abs() <= CN_QUANT);
+        assert!((row.lng - 3000.0).abs() <= CN_QUANT);
+        assert_eq!(row.kind, 0);
+        assert_eq!(row.layers, 1 << 1, "打包器定出的楼层原样读回");
+        assert_eq!(row.mask, Some(1), "掩码 1 是常驻");
+        assert!(!row.bulk);
+    }
+
+    /// 种类表里没有的种类下标、没有图层的行、掩码为 0 的行都是数据错误。
+    #[test]
+    fn cn_rejects_unknown_kind_empty_layers_and_zero_mask() {
+        let kinds = KindTable::from_json(KINDS).unwrap();
+        assert!(MarkerSet::from_cn(&cn_bytes(&[(0, 0, 900, 1, u32::MAX)]), "dam", &kinds).is_err());
+        assert!(MarkerSet::from_cn(&cn_bytes(&[(0, 0, 0, 1, 0)]), "dam", &kinds).is_err());
+        assert!(MarkerSet::from_cn(&cn_bytes(&[(0, 0, 0, 0, u32::MAX)]), "dam", &kinds).is_err());
+    }
+
+    /// 格式版本与截断都要报错，而不是解出半份数据。
+    #[test]
+    fn cn_rejects_bad_format_and_truncation() {
+        let kinds = KindTable::from_json(KINDS).unwrap();
+        let mut bytes = cn_bytes(&[(0, 0, 0, 1, u32::MAX)]);
+        bytes[0] = 9;
+        assert!(MarkerSet::from_cn(&bytes, "dam", &kinds).is_err());
+
+        let good = cn_bytes(&[(0, 0, 0, 1, u32::MAX)]);
+        assert!(MarkerSet::from_cn(&good[..good.len() - 1], "dam", &kinds).is_err());
+    }
+
+    /// 种类表增删或换序之后，旧文件里的种类下标会指向别的种类 —— 必须报错。
+    ///
+    /// `kinds.get()` 只做边界检查：下标 0 在任何非空表里都合法，所以错位是静默的，
+    /// 点位会画成错误的颜色、优先级与名称。
+    #[test]
+    fn cn_rejects_a_file_written_against_another_kind_table() {
+        let kinds = KindTable::from_json(KINDS).unwrap();
+        let bytes = cn_bytes(&[(4000, 8000, 0, 1, u32::MAX)]);
+        // 同样的下标 0，换一张少一个种类的表：读得出来，但含义变了。
+        let shorter = KindTable::from_json(
+            r##"[{"category":"locations","subcategory":"extraction","zh":"撤离点","priority":0,"default":true,"color":"#35e06a"}]"##,
+        )
+        .unwrap();
+        let err = MarkerSet::from_cn(&bytes, "dam", &shorter).expect_err("错位的种类表必须被拒绝");
+        assert!(err.contains("种类表"), "错误信息要说明是种类表不匹配：{err}");
+
+        // 指纹只覆盖 `(category, subcategory)` 序列：改名、改色、改优先级都不让文件失效。
+        let renamed = KindTable::from_json(
+            r##"[
+              {"category":"locations","subcategory":"extraction","zh":"改过的名字","priority":9,"default":false,"color":"#123456"},
+              {"category":"locations","subcategory":"hatch","zh":"奇袭者暗门","priority":0,"default":true,"color":"#35e06a"},
+              {"category":"locations","subcategory":"locked_room","zh":"上锁的房间","priority":1,"default":true,"color":"#ff4d4d"},
+              {"category":"containers","subcategory":"security_breach","zh":"保险柜","priority":2,"default":true,"color":"#ff7ad9"},
+              {"category":"containers","subcategory":"base_container","zh":"容器","priority":10,"default":false,"color":"#868e96"},
+              {"category":"events","subcategory":"snow_pile","zh":"雪堆","priority":10,"default":false,"color":"#e7f5ff"}]"##,
+        )
+        .unwrap();
+        assert_eq!(renamed.id_fingerprint(), kinds.id_fingerprint(), "改名改色不改指纹");
+        assert!(MarkerSet::from_cn(&bytes, "dam", &renamed).is_ok());
+    }
+
+    /// 国服行并进一个已有集合后一起投影：坐标同域，掩码同一套位。
+    #[test]
+    fn cn_extends_public_rows() {
+        let kinds = KindTable::from_json(KINDS).unwrap();
+        let mut set = MarkerSet::from_json(
+            r#"{"map":"dam","rows":[{"lat":100.0,"lng":200.0,"category":"locations","subcategory":"extraction"}]}"#,
+            &kinds,
+        )
+        .unwrap();
+        let cn = MarkerSet::from_cn(&cn_bytes(&[(4000, 8000, 0, 1 << 9, u32::MAX)]), "dam", &kinds).unwrap();
+        set.extend_cn(cn, &kinds);
+        assert_eq!(set.rows.len(), 2);
+        assert_eq!(set.rows[0].lat, 100.0);
+        assert_eq!(set.rows[1].lat, 1000.0);
+        assert_eq!(set.rows[1].mask, Some(1 << 9));
+        assert_eq!(set.zones.of_row.len(), 2, "合并后区域表按全量行重算");
+    }
+
+    /// 定出楼层的国服行只画在那一层；没定出来的两层都画。
+    #[test]
+    fn cn_rows_stay_on_their_floor() {
+        let kinds = KindTable::from_json(KINDS).unwrap();
+        let cn = MarkerSet::from_cn(
+            &cn_bytes(&[
+                (4000, 8000, 0, 1, 1),
+                (4000, 8000, 0, 1, 1 << 1),
+                (4000, 8000, 0, 1, u32::MAX),
+            ]),
+            "spaceport",
+            &kinds,
+        )
+        .unwrap();
+        let pick = |layer: u32| {
+            let explicit = vec![false; kinds.len()];
+            let mut unknown = Vec::new();
+            select(&cn, &kinds, layer, &kinds.defaults(), &explicit, &[], false, &mut unknown).rows
+        };
+        assert_eq!(pick(0), [0, 2], "第 0 层只画第 0 层的行与未分层的行");
+        assert_eq!(pick(1), [1, 2]);
+    }
+
+    /// 常驻国服行（掩码置位 0）在任何事件状态下都画得出来，也不报未知事件位。
+    #[test]
+    fn cn_always_present_rows_survive_every_event() {
+        let kinds = KindTable::from_json(KINDS).unwrap();
+        let cn = MarkerSet::from_cn(&cn_bytes(&[(4000, 8000, 0, 1, u32::MAX)]), "dam", &kinds).unwrap();
+        let explicit = vec![false; kinds.len()];
+        for bits in [&[][..], &[7], &[9], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 14, 16]] {
+            let mut unknown = Vec::new();
+            let kept = select(&cn, &kinds, 0, &kinds.defaults(), &explicit, bits, false, &mut unknown);
+            assert_eq!(kept.rows, [0], "事件位 {bits:?} 下常驻国服行被隐藏了");
+            assert!(unknown.is_empty(), "常驻国服行不该报出未知事件位");
+        }
+    }
+
+    /// 继承到掩码的国服行按该图自己的事件位判定：掩码 512 是大坝的寒潮（第 9 位），
+    /// 所以它只在寒潮进行时出现，夜间奇袭（第 7 位）进行时不出现。
+    ///
+    /// 这是打包器曾经按「ActivityNode → 容器 → spawner 名」套事件时的回归测试：那条路径
+    /// 解出的是整张关卡的 spawner 名单，会把无关事件套到行上。现在掩码只从同一位置的
+    /// 同类行继承。
+    #[test]
+    fn cn_inherited_masks_follow_the_maps_own_event_bits() {
+        let kinds = KindTable::from_json(KINDS).unwrap();
+        let cn = MarkerSet::from_cn(&cn_bytes(&[(4000, 8000, 0, 1 << 9, u32::MAX)]), "dam", &kinds).unwrap();
+        let explicit = vec![false; kinds.len()];
+        let pick = |bits: &[u8]| {
+            let mut unknown = Vec::new();
+            select(&cn, &kinds, 0, &kinds.defaults(), &explicit, bits, false, &mut unknown).rows
+        };
+        assert_eq!(pick(&[9]), [0], "寒潮进行时该行出现");
+        assert!(pick(&[7]).is_empty(), "夜间奇袭进行时该行不出现");
+        assert!(pick(&[]).is_empty(), "没有事件时该行不出现");
+        let mut unknown = Vec::new();
+        select(&cn, &kinds, 0, &kinds.defaults(), &explicit, &[9], false, &mut unknown);
+        assert!(unknown.is_empty(), "寒潮位在大坝事件表里，不该报未知");
+    }
+
+    /// 体积段读回来，中心、半径与种类都还原。
+    #[test]
+    fn cn_volumes_decode() {
+        let kinds = KindTable::from_json(KINDS).unwrap();
+        let bytes = cn_bytes_with(
+            &kinds,
+            &[],
+            &[(8000, 12000, 160, 0), (4000, 4000, 40, 0)],
+        );
+        let set = MarkerSet::from_cn(&bytes, "dam", &kinds).unwrap();
+        assert_eq!(set.cn_volumes.len(), 2);
+        let v = set.cn_volumes[0];
+        assert!((v.centre.0 - 2000.0).abs() <= CN_QUANT);
+        assert!((v.centre.1 - 3000.0).abs() <= CN_QUANT);
+        assert!((v.radius - 40.0).abs() <= CN_QUANT);
+        assert_eq!(v.kind, 0);
+        // 半径为 0 的体积没有意义：一个确定的点不是一个范围。
+        let bad = cn_bytes_with(&kinds, &[], &[(8000, 12000, 0, 0)]);
+        assert!(MarkerSet::from_cn(&bad, "dam", &kinds).is_err());
+    }
+
+    /// 体积把落在它半径内的行 —— 公开的与国服的都算 —— 收进一个区域，半径取体积的真实值。
+    ///
+    /// 这是对「已有行照旧聚类、国服行单算」的回归：那样已有行的区域仍是聚类包络而不是
+    /// spawner 的真实范围；国服行则变成一堆半径 0 的独立区域（蓝门实测 832 个），画回
+    /// 原始位置、与聚类标记重复。
+    /// `blue-gate` 的 `arc_courier`（`AREAS` 里 k=7）是门槛最低的区域种类：`rows` 行会按 k
+    /// 聚成 `rows / 3` 个区域，每个区域 3 行、彼此紧挨着。
+    fn clustered_courier(rows: usize, at: (f64, f64)) -> (KindTable, MarkerSet) {
+        let kinds = KindTable::builtin();
+        let text = (0..rows)
+            .map(|i| {
+                format!(
+                    r#"{{"lat":{},"lng":{},"category":"containers","subcategory":"arc_courier"}}"#,
+                    at.0 + i as f64,
+                    at.1 + i as f64
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let set = MarkerSet::from_json(&format!(r#"{{"map":"blue-gate","rows":[{text}]}}"#), &kinds).unwrap();
+        (kinds, set)
+    }
+
+    #[test]
+    fn a_volume_takes_both_public_and_cn_rows_inside_it() {
+        // 21 行聚成 7 个区域，全部落在 (2000..2020) 这一小片里。
+        let (kinds, mut set) = clustered_courier(21, (2000.0, 2000.0));
+        assert_eq!(set.zones.areas.len(), 7, "前提：21 行按 k=7 聚成 7 个区域");
+        let clustered_max = set.zones.areas.iter().map(|a| a.radius).fold(0.0, f64::max);
+
+        // 一个半径 50 世界单位的体积，中心 (2000, 2000)：21 行已有行与两行国服行都在它的范围内。
+        let kind = kinds.id_of("containers", "arc_courier").unwrap();
+        let cn = MarkerSet::from_cn(
+            &cn_bytes_with(
+                &kinds,
+                &[(8000, 8000, kind as u32, 1, u32::MAX), (8120, 8000, kind as u32, 1, u32::MAX)],
+                &[(8000, 8000, 200, kind as u32)],
+            ),
+            "blue-gate",
+            &kinds,
+        )
+        .unwrap();
+        set.extend_cn(cn, &kinds);
+        assert_eq!(set.rows.len(), 23);
+
+        // 23 行全部归同一个体积区域，半径是体积的真实半径而不是聚类包络。
+        let ids: Vec<_> = (0..23).map(|i| set.zones.of_row[i].unwrap()).collect();
+        assert!(ids.windows(2).all(|w| w[0] == w[1]), "全部行同一个区域");
+        let area = &set.zones.areas[ids[0] as usize];
+        assert!((area.radius - 50.0).abs() <= CN_QUANT, "半径是体积的真实半径 {}", area.radius);
+        assert_eq!(area.rows, 23, "区域记下它收了几行");
+        // 聚类把 21 行划成 7 个小区域（半径 clustered_max），体积把它们并成一个 50 的范围。
+        assert!(clustered_max < 50.0, "前提：聚类包络 {clustered_max} 小于体积半径");
+        // 被体积整片收走的 7 个聚类区域不留在表里。
+        assert_eq!(set.zones.areas.len(), 1, "只剩体积自己的区域：{}", set.zones.areas.len());
+    }
+
+    /// 体积收不到的行仍留在聚类里，不会变成半径 0 的独立区域。
+    #[test]
+    fn rows_outside_every_volume_stay_clustered() {
+        let (kinds, mut set) = clustered_courier(21, (9000.0, 9000.0));
+        let kind = kinds.id_of("containers", "arc_courier").unwrap();
+        // 体积远在 (2000, 2000)，收不到 (9000, 9000) 附近的行；一行国服行也在远处。
+        let cn = MarkerSet::from_cn(
+            &cn_bytes_with(
+                &kinds,
+                &[(36000, 36000, kind as u32, 1, u32::MAX)],
+                &[(8000, 8000, 200, kind as u32)],
+            ),
+            "blue-gate",
+            &kinds,
+        )
+        .unwrap();
+        set.extend_cn(cn, &kinds);
+        // 体积一个都没收到，所以聚类结果原样保留：7 个区域，22 行分进去。
+        assert_eq!(set.zones.areas.len(), 7, "体积没收行时聚类不变：{}", set.zones.areas.len());
+        let total: u32 = set.zones.areas.iter().map(|a| a.rows).sum();
+        assert_eq!(total, 22, "22 行都在某个区域里");
+        // 没有任何区域是「半径 0 的孤立单行」——那会让标记画回原始位置、与聚类标记重复。
+        let singletons = set.zones.areas.iter().filter(|a| a.rows == 1 && a.radius == 0.0).count();
+        assert_eq!(singletons, 0, "不该有半径 0 的独立区域：{:?}", set.zones.areas);
+    }
+
+    /// 体积收走一个聚类区域的**一部分**行时，剩下的成员重新决定这个区域的中心与半径。
+    ///
+    /// 这是对「仍被聚类区域拥有的行原样沿用 `zones.areas[old]`，只改 `rows`」的回归：
+    /// 那样留下的区域中心落在已被收走的位置上，半径按原成员算，里面一个成员都不剩。
+    /// 其余体积测试要么整片收走一个区域、要么一个都不收，旧实现全都能通过。
+    #[test]
+    fn a_partly_claimed_area_is_recomputed_from_its_leftovers() {
+        // 21 行聚成 7 个区域；第一个区域是行 0..=3，中心 (2001.5, 2001.5)、半径 2.121。
+        let (kinds, mut set) = clustered_courier(21, (2000.0, 2000.0));
+        let kind = kinds.id_of("containers", "arc_courier").unwrap();
+        let before = set.zones.areas[0];
+        assert_eq!(before.rows, 4, "前提：区域 0 有四个成员");
+        let members: Vec<usize> = (0..21).filter(|&i| set.zones.of_row[i] == Some(0)).collect();
+        assert_eq!(members, [0, 1, 2, 3], "前提：区域 0 的成员是行 0..=3");
+
+        // 体积中心 (2000, 2000)、半径 1.5：收走行 0（距离 0）与行 1（距离 1.414），
+        // 行 2（距离 2.828）留在外面 —— 区域 0 只被收走一半。
+        let cn = MarkerSet::from_cn(
+            &cn_bytes_with(&kinds, &[], &[(8000, 8000, 6, kind as u32)]),
+            "blue-gate",
+            &kinds,
+        )
+        .unwrap();
+        set.extend_cn(cn, &kinds);
+        assert_eq!(set.rows.len(), 21, "没有新增国服行");
+        assert_eq!(set.zones.areas.len(), 8, "一个体积区域 + 七个聚类区域（区域 0 仍剩两行）");
+
+        let kept = set.zones.of_row[2].expect("行 2 仍属于某个区域");
+        assert_eq!(set.zones.of_row[3], Some(kept), "行 2 与行 3 仍在同一个区域");
+        assert_ne!(kept, 0, "留下的区域不是体积区域");
+        let area = set.zones.areas[kept as usize];
+        assert_eq!(area.rows, 2, "只剩两行");
+        // 中心与半径取剩下两行的位置：(2002.5, 2002.5)，到 (2002, 2002) 与 (2003, 2003)
+        // 各 0.707。沿用原值会得到中心 (2001.5, 2001.5)、半径 2.121。
+        assert!(
+            (area.centre.0 - 2002.5).abs() < 1e-6 && (area.centre.1 - 2002.5).abs() < 1e-6,
+            "中心应是剩下两行的中点 {:?}",
+            area.centre
+        );
+        assert!((area.radius - 0.5f64.hypot(0.5)).abs() < 1e-6, "半径 {} 应是 0.707", area.radius);
+        // 剩下的每一行都真的落在自己区域的半径内 —— 这是沿用原值时会破的那条。
+        for i in [2usize, 3] {
+            let d = (set.rows[i].lat - area.centre.0).hypot(set.rows[i].lng - area.centre.1);
+            assert!(d <= area.radius + 1e-9, "行 {i} 离中心 {d}，在半径 {} 之外", area.radius);
+        }
+    }
+
+    /// 体积只收同种类的行：不同种类的行不会被吸进别人的区域里。
+    #[test]
+    fn cn_volumes_only_take_their_own_kind() {
+        let kinds = KindTable::from_json(KINDS).unwrap();
+        let mut set = MarkerSet::from_json(r#"{"map":"dam","rows":[]}"#, &kinds).unwrap();
+        // 种类 0 的体积，种类 1 的行落在它的范围内。
+        let cn = MarkerSet::from_cn(
+            &cn_bytes_with(&kinds, &[(8000, 8000, 1, 1, u32::MAX)], &[(8000, 8000, 200, 0)]),
+            "dam",
+            &kinds,
+        )
+        .unwrap();
+        set.extend_cn(cn, &kinds);
+        // 种类 1 不是区域种类，所以它不属于任何区域；种类 0 的体积没收到任何行，不进表。
+        assert!(set.zones.of_row[0].is_none(), "别种类的行不该被吸进这个体积");
+        assert!(set.zones.areas.is_empty(), "没收行的体积不建区域");
+    }
+
+    /// 区域的 `rows` 与实际成员数一致。
+    #[test]
+    fn zone_member_counts_match_their_rows() {
+        let (kinds, mut set) = clustered_courier(21, (2000.0, 2000.0));
+        let kind = kinds.id_of("containers", "arc_courier").unwrap();
+        let cn = MarkerSet::from_cn(
+            &cn_bytes_with(
+                &kinds,
+                &[(8000, 8000, kind as u32, 1, u32::MAX), (8040, 8000, kind as u32, 1, u32::MAX)],
+                &[(8000, 8000, 200, kind as u32)],
+            ),
+            "blue-gate",
+            &kinds,
+        )
+        .unwrap();
+        set.extend_cn(cn, &kinds);
+        let mut counted = vec![0u32; set.zones.areas.len()];
+        for id in set.zones.of_row.iter().flatten() {
+            counted[*id as usize] += 1;
+        }
+        for (i, area) in set.zones.areas.iter().enumerate() {
+            assert_eq!(area.rows, counted[i], "区域 {i} 的 rows 与成员数不符");
+        }
     }
 }

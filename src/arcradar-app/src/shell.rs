@@ -56,7 +56,6 @@ const MENU_PURE_DATA: usize = 1;
 const MENU_INFO: usize = 2;
 const MENU_EXPORT: usize = 3;
 const MENU_OPEN_LOG: usize = 4;
-const MENU_UPDATE: usize = 5;
 const MENU_QUIT: usize = 6;
 
 const CLASS_SHELL: PCWSTR = w!("ArcRadarShell");
@@ -84,7 +83,6 @@ pub enum Command {
     ShowInfo,
     ExportDiagnostics,
     OpenLog,
-    UpdateAllMarkers,
     Quit,
 }
 
@@ -322,7 +320,6 @@ fn command_of(id: u32) -> Option<Command> {
         MENU_INFO => Command::ShowInfo,
         MENU_EXPORT => Command::ExportDiagnostics,
         MENU_OPEN_LOG => Command::OpenLog,
-        MENU_UPDATE => Command::UpdateAllMarkers,
         MENU_QUIT => Command::Quit,
         _ => return None,
     })
@@ -339,7 +336,6 @@ pub fn build_menu(pure_data: bool) -> Result<HMENU, String> {
             (0, ""),
             (MENU_EXPORT, "导出诊断信息"),
             (MENU_OPEN_LOG, "打开日志"),
-            (MENU_UPDATE, "更新全部点位"),
             (0, ""),
             (MENU_QUIT, "退出"),
         ];
@@ -754,7 +750,8 @@ impl Shell {
     pub fn show_first_run(&self) -> Result<FirstRunChoice, String> {
         let title = wide("ArcRadar");
         let text = wide(
-            "ArcRadar 只读取屏幕像素和公开地图数据，不读游戏内存、不注入、不模拟键鼠。\n\n\
+            "ArcRadar 只读取屏幕像素和离线数据包，不读游戏内存、不注入、不模拟键鼠，\n\
+             运行时也不访问游戏文件。\n\n\
              腾讯 ACE 对「后台运行的与游戏相关的第三方软件」没有公开表态，是否允许由官方判定，\
              本工具不保证零风险。\n\n\
              游戏必须以无边框或窗口化全屏运行，独占全屏下叠加层不可见。\n\n\
@@ -763,7 +760,7 @@ impl Shell {
              是：叠加层（在游戏画面上显示标记）\n\
              否：纯资料模式（不截屏、不叠加，只在后台计算）\n\
              取消：稍后决定（默认叠加层）\n\n\
-             地图与点位数据 © MetaForge — https://metaforge.app/arc-raiders\n\
+             点位数据为随数据包分发的国服点位\n\
              图标字形来自 game-icons.net（CC BY 3.0），作者见随包的 CREDITS-icons.txt",
         );
         // SAFETY: 两个字符串都是以 NUL 结尾的缓冲区，比这次模态调用活得久；消息框没有属主
@@ -1050,7 +1047,6 @@ mod tests {
             MENU_INFO,
             MENU_EXPORT,
             MENU_OPEN_LOG,
-            MENU_UPDATE,
             MENU_QUIT,
         ] {
             assert!(command_of(id as u32).is_some(), "{id} has no command");

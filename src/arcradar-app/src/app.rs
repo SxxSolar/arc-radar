@@ -4,7 +4,7 @@
 //! （地图关闭时以 5 Hz 抓一小块裁剪），把帧交给引擎，投影点位并绘制结果。网络工作跑在
 //! 自己的线程上，通过共享槽位发布结果，所以慢速下载绝不会拖慢一帧。
 //!
-//! 点位数据 © MetaForge — <https://metaforge.app/arc-raiders>
+//! 点位数据：随数据包分发的国服点位。
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -69,9 +69,7 @@ pub const OPENCV_THREADS: i32 = 6;
 /// GDI 兜底路径读帧不可能快于这个间隔。
 pub const GDI_PERIOD: Duration = Duration::from_millis(33);
 /// 点位数据比这个更旧时，在地图打开时于后台刷新（FR-11）。
-pub const MARKER_TTL_S: f64 = 7.0 * 24.0 * 3600.0;
 /// 点位数据在这么近的时间内刷新过的地图不再刷新。
-pub const REFRESH_RETRY_S: f64 = 10.0 * 60.0;
 /// 事件排期刷新周期。
 pub const SCHEDULE_PERIOD: Duration = Duration::from_secs(60);
 /// 桌面复制连续重建多少次仍未交付帧，截屏就退回 GDI。
@@ -92,9 +90,6 @@ pub const WARM_UP: Duration = Duration::from_secs(5);
 const CN_SCHEDULE_URL: &str = "https://arc-api.qq.com/arc-web-mp-server/mp/api/wiki/getMapEventList";
 const CN_REFERER: &str = "https://arc.qq.com/act/a20261201tools/index.html";
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const MARKERS_URL: &str = "https://metaforge.app/api/game-map-data?tableID=arc_map_data&mapID=";
-const MARKERS_UA: &str = "arc-radar/0.1 (screen-only overlay; +https://metaforge.app/arc-raiders)";
-const ATTRIBUTION: &str = "Map data © MetaForge — https://metaforge.app/arc-raiders";
 
 /// 数据线程发布的内容。
 #[derive(Default)]
@@ -106,7 +101,6 @@ pub struct Data {
     /// 给人看的问题列表（缺参考图、下载失败）。
     pub problems: Vec<String>,
     /// 地图 → 上一次下载尝试的 Unix 秒数，这样下载失败的地图不会在每次打开地图时重试。
-    pub refresh_tried: BTreeMap<String, f64>,
     /// 排期请求进行中时置位。
     pub schedule_busy: Arc<AtomicBool>,
     /// 以上任何一项变化时自增。
@@ -495,42 +489,34 @@ fn header_number(text: &str, key: &str) -> Option<f64> {
     rest[..end].parse().ok()
 }
 
-fn markers_path(local: &Path, map: &str) -> PathBuf {
-    local.join("markers").join(format!("{map}.json"))
-}
-
-/// 一张地图的点位：运行时缓存比数据包里的那份更新、且是为当前数据包布局写入时用缓存，
-/// 否则用数据包。
-fn load_markers(pack: &Pack, local: &Path, map: &str) -> Result<MarkerSet, String> {
-    let mut text = pack.read_markers(map)?;
-    let packed_at = header_number(&text, "fetched").unwrap_or(0.0);
-    if let Ok(cached) = std::fs::read_to_string(markers_path(local, map)) {
-        let fresh = header_number(&cached, "fetched").unwrap_or(0.0) > packed_at
-            && header_number(&cached, "pack_version").map(|v| v as u32) == Some(PACK_VERSION);
-        if fresh {
-            text = cached;
+/// 一张地图的点位：**只读国服数据**（`cn/<map>.cn`）。
+///
+/// 外部社区点位不再参与：那些是别处玩家的投稿，与国服实际摆放的物件不一致。
+/// 参考图几何由数据包提供，点位只有国服这一份。
+///
+/// 每一条加载路径 —— 数据包、运行时缓存、下载刷新、`--analyze` —— 都走这里，否则某条路径上
+/// 会悄悄混进外部点位或丢掉国服点位。
+fn load_cn_markers(pack: &Pack, map: &str) -> Result<MarkerSet, String> {
+    let path = pack.root.join("cn").join(format!("{map}.cn"));
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        // 这张图没有国服点位文件不是错误：地图仍然可以打开、参考图仍然可用，只是没有点位
+        // 可画。彭多拉山口就是这样 —— 它的点位与参考图坐标对不上，没有打包。
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            info!("国服点位 {map}：没有 {}，该图无点位", path.display());
+            return Ok(MarkerSet::empty(map));
         }
-    }
-    MarkerSet::from_json(&text, &pack.kinds)
-}
-
-/// 下载一张地图的点位，按数据包的文件格式返回。
-fn download_markers(map: &str) -> Result<String, String> {
-    let url = format!("{MARKERS_URL}{map}");
-    let r = net::get(&url, &[("user-agent", MARKERS_UA)], 60_000)?;
-    if r.status != 200 {
-        return Err(format!("HTTP {}", r.status));
-    }
-    let body = String::from_utf8(r.body).map_err(|_| "响应不是 UTF-8".to_string())?;
-    let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| format!("响应无法解析: {e}"))?;
-    let rows = v.get("allData").and_then(|r| r.as_array()).ok_or("响应缺少 allData")?;
-    Ok(serde_json::json!({
-        "map": map,
-        "fetched": now(),
-        "pack_version": PACK_VERSION,
-        "rows": rows,
-    })
-    .to_string())
+        Err(e) => return Err(format!("国服点位文件无法读取 {}: {e}", path.display())),
+    };
+    let cn = MarkerSet::from_cn(&bytes, map, &pack.kinds)?;
+    // `from_cn` 不建区域表：区域归属依赖全量行，由 `extend_cn` 重算。这里并进一个空集合，
+    // 所以算出来的就是纯国服数据的区域 —— 文件里的体积把落在其半径内、种类相同的行收进
+    // 一个区域，其余行按 `AREAS` 聚类。少了这一步，体积全部失效、候选位置不会折叠到区域
+    // 中心，`Cell::zone` 恒为 `None`，提示框里的候选位置数也没了。
+    let mut set = MarkerSet::empty(map);
+    set.extend_cn(cn, &pack.kinds);
+    info!("国服点位 {map}：{} 条，区域 {} 个", set.rows.len(), set.zones.areas.len());
+    Ok(set)
 }
 
 fn publish(data: &Arc<Mutex<Data>>, map: &str, set: MarkerSet) {
@@ -550,59 +536,13 @@ fn add_problem(data: &Arc<Mutex<Data>>, text: String) {
     }
 }
 
-/// 加载一张地图的点位，比 TTL 更旧时刷新。
-fn load_map(data: &Arc<Mutex<Data>>, pack: &Arc<Pack>, local: &Path, map: &str) {
-    match load_markers(pack, local, map) {
-        Ok(set) => {
-            let age = now() - set.fetched;
-            info!("点位 {map}：{} 条，{:.1} 天前", set.rows.len(), age / 86_400.0);
-            publish(data, map, set);
-            if age > MARKER_TTL_S {
-                refresh_map(data, pack, local, map);
-            }
-        }
-        Err(e) => add_problem(data, format!("点位 {map} 无法加载：{e}")),
+/// 加载一张地图的国服点位。国服数据是随数据包分发的离线文件，不联网、不刷新 ——
+/// 联网拉的是外部社区点位，那不是这个程序要显示的东西。
+fn load_map(data: &Arc<Mutex<Data>>, pack: &Arc<Pack>, _local: &Path, map: &str) {
+    match load_cn_markers(pack, map) {
+        Ok(set) => publish(data, map, set),
+        Err(e) => add_problem(data, format!("国服点位 {map} 无法加载：{e}")),
     }
-}
-
-/// 在后台下载一张地图的点位；新数据落地之前继续使用旧集合。
-fn refresh_map(data: &Arc<Mutex<Data>>, pack: &Arc<Pack>, local: &Path, map: &str) {
-    let at = now();
-    if let Ok(mut d) = data.lock() {
-        if d.refresh_tried.get(map).is_some_and(|t| at - *t < REFRESH_RETRY_S) {
-            return;
-        }
-        d.refresh_tried.insert(map.to_string(), at);
-    }
-    let (data, pack, local, map) = (data.clone(), pack.clone(), local.to_path_buf(), map.to_string());
-    std::thread::spawn(move || match download_markers(&map) {
-        Ok(text) => {
-            let set = match MarkerSet::from_json(&text, &pack.kinds) {
-                Ok(s) => s,
-                Err(e) => {
-                    add_problem(&data, format!("点位 {map} 下载结果无法解析：{e}"));
-                    return;
-                }
-            };
-            // 写在缓存旁边再改名覆盖：写到一半时崩溃或磁盘写满，上一份缓存仍然完整。
-            // 写了一半的缓存会被解析成行数更少的文件，并在下次刷新之前一直被使用。
-            let path = markers_path(&local, &map);
-            let tmp = path.with_extension("json.tmp");
-            let written = path
-                .parent()
-                .map(|p| std::fs::create_dir_all(p).is_ok())
-                .unwrap_or(false)
-                && std::fs::write(&tmp, &text).is_ok()
-                && std::fs::rename(&tmp, &path).is_ok();
-            if !written {
-                let _ = std::fs::remove_file(&tmp);
-                warn!("点位 {map} 缓存写入失败：{}", path.display());
-            }
-            info!("点位 {map} 已更新：{} 条", set.rows.len());
-            publish(&data, &map, set);
-        }
-        Err(e) => add_problem(&data, format!("点位 {map} 更新失败，继续使用旧数据：{e}")),
-    });
 }
 
 /// 在后台线程上加载每张地图的点位，上次打开的那张地图排在最前。
@@ -1525,9 +1465,6 @@ impl App {
                 let map = map.to_string();
                 std::thread::spawn(move || load_map(&data, &pack, &local, &map));
             }
-            (Some(_), Some(age)) if age > MARKER_TTL_S => {
-                refresh_map(&self.data, &self.pack, &self.local_dir, map);
-            }
             _ => {}
         }
         let _ = layer;
@@ -1622,12 +1559,13 @@ impl App {
         }
         self.logged_dropped = result.dropped;
         debug!(
-            "scene: {} selected ({} the current mode's own), {} drawn, {} sprites, {} texts; map window {:?}, toolbar {:?}",
+            "scene: {} selected ({} the current mode's own), {} drawn, {} sprites, {} texts, {} rings; map window {:?}, toolbar {:?}",
             result.selected,
             result.mode_specific,
             result.drawn,
             result.scene.sprites.len(),
             result.scene.texts.len(),
+            result.scene.strokes.len(),
             panels.window,
             self.toolbar_layout.as_ref().map(|t| t.rect)
         );
@@ -2216,12 +2154,6 @@ impl App {
                     self.shell.notify("日志尚未创建");
                 }
             }
-            ShellEvent::Command(Command::UpdateAllMarkers) => {
-                for map in MAPS {
-                    refresh_map(&self.data, &self.pack, &self.local_dir, map);
-                }
-                self.shell.notify("正在后台更新全部点位");
-            }
             ShellEvent::Command(Command::Quit) => {
                 self.quitting.store(true, Ordering::Relaxed);
                 self.shell.quit();
@@ -2317,8 +2249,7 @@ impl App {
         s.push_str(&format!("配置：{}\n", self.config_path.display()));
         s.push_str(&format!("数据：{}\n", self.data_dir.display()));
         s.push_str("游戏须以无边框或窗口化全屏运行。\n\n");
-        s.push_str(ATTRIBUTION);
-        s.push('\n');
+        s.push_str("点位数据：随数据包分发的国服点位。\n");
         s
     }
 
@@ -2464,7 +2395,7 @@ impl App {
                 "data": self.data_dir,
                 "local": self.local_dir,
             },
-            "attribution": ATTRIBUTION,
+            "attribution": "国服点位",
         });
         let text = serde_json::to_string_pretty(&report).map_err(|e| format!("报告无法序列化: {e}"))?;
         // 生效中的配置，而不是文件里的：两者恰好在文件解析不了时不同，而那时运行中的那份才重要。
@@ -2611,7 +2542,7 @@ pub fn analyze(image: &Path, data: Option<&Path>, dump: Option<&Path>) -> Result
     let Some(geo) = engine.geo() else {
         return Ok(());
     };
-    let set = MarkerSet::from_json(&pack.read_markers(map)?, &pack.kinds)?;
+    let set = load_cn_markers(&pack, map)?;
     let config = Config::default();
     let enabled = config.enabled_kinds(&pack.kinds);
     let explicit = config.explicit_kinds(&pack.kinds);
@@ -2624,7 +2555,12 @@ pub fn analyze(image: &Path, data: Option<&Path>, dump: Option<&Path>) -> Result
         .iter()
         .filter(|(x, y)| window.contains_point(*x as f64, *y as f64))
         .count();
-    println!("  点位：选中 {}，落在地图可见范围内 {}", rows.len(), inside);
+    println!(
+        "  点位：国服 {} 条，选中 {}，落在地图可见范围内 {}",
+        set.rows.len(),
+        rows.len(),
+        inside
+    );
     if !unknown.is_empty() {
         println!("  事件表不认识的位：{unknown:?}");
     }

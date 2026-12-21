@@ -113,7 +113,10 @@ v1 范围（containers / locations / nature / events 四个类别）的全部种
 ## 备注
 
 - `mine`（地雷）594 行全在蓝门，其中 72 行带事件条件（位 0，或位 13 = 蓝门的「上锁的大门」）。
-- `snowblind_dig_spot`（818 行）和 `snowblind_snow_pile`（54 行）全在彭多拉山口，用位 18。位 18 的候选是 Snowblind 或 Ceasefire（彭多拉山口在 MetaForge 事件列表里的四个事件中，ARC Frigate = 位 16、Redirection = 位 17 已映射），未确认；国服排期今日为空（投票期），无法核对。掩码位未映射，保留显示并记日志；这两类默认关。
+- `snowblind_dig_spot`（818 行）和 `snowblind_snow_pile`（54 行）全在彭多拉山口，用位 18。位 18 的候选是 Snowblind 或 Ceasefire（彭多拉山口在公开事件列表里的四个事件中，ARC Frigate = 位 16、Redirection = 位 17 已映射），未确认；掩码位未映射，保留显示并记日志；这两类默认关。
+  - 2026-12-20 复核：公开排期接口里 Snowblind 与 Ceasefire 都在彭多拉山口，但事件位映射取不到（4 个候选表名都是 HTTP 500），所以仍无法确定位 18 是哪一个。
+  - 国服排期（`getMapEventList`，2026-12-20 21:22 实测 `voteCounting: false`、6 个 ongoing + 82 个 upcoming）**覆盖 6 张图，独缺 FrozenTrail（彭多拉山口）**。所以即使映射了位 18，国服排期也永远判不出该事件，这两类只会按「已知但未在进行」被隐藏 —— 而它们默认关，玩家要手动打开才会看到。当前不映射（始终显示、记一次日志）不会让玩家少看到任何东西。
+  - 结论：位 18 维持不映射。要改需要公开的事件位映射，或在彭多拉山口的实际对局里核对这两类只在哪个事件出现。
 - `antenna` 在两个类别里都叫「天线」：`events` 下 8 行全在太空港（掩码是位 0，或位 9 = 隐藏地堡），`locations` 下 1 行在蓝门。种类以 `(category, subcategory)` 区分。
 - ARC 残骸类容器（`android`、`arc_courier`、`arc_husk`、`arc_probe`、`baron_husk`、`deforester_husk`、`rocketeer_husk`、`wasp_husk`）合计 3,992 行，77% 是批量点位，默认关。
 - 官方物品表里的 ARC 单位叫法：`rocketeer` 有「“火箭手”引擎」「火箭手模型」；`wasp` 有「“黄蜂”引擎」「“马蜂”引擎」两组，条目里没有字段说明哪个是 Wasp；`arc_courier`、`arc_probe`、`android`、`baron_husk`、`deforester_husk` 在物品表里找不到对应单位名。

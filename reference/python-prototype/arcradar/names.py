@@ -64,7 +64,7 @@ KINDS: dict[str, tuple[str, int, bool, str]] = {
     "frigate_cargo":         ("护卫舰货物",    10, False, "#74c0fc"),
 }
 
-# MetaForge 事件名 -> 中文（与国服客户端事件列表一致）
+# 事件规范名 -> 中文（与国服客户端事件列表一致）
 EVENTS_ZH: dict[str, str] = {
     "Night Raid": "夜间奇袭", "Electromagnetic Storm": "电磁风暴", "Cold Snap": "寒潮",
     "Hurricane": "飓风", "Close Scrutiny": "严密排查", "Harvester": "收割者",

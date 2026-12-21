@@ -4,7 +4,7 @@
 //! （`arc-api.qq.com/.../getMapEventList`）。它列出的是每张地图排了哪些事件，而不是某场
 //! 对局实际抽到了什么，所以只在事件期间出现的标记可能差一个事件。
 //!
-//! 标记数据 © MetaForge — <https://metaforge.app/arc-raiders>
+//! 事件排期来自国服官方接口；事件位表与点位文件里的事件掩码同一位号。
 
 use serde::Deserialize;
 
@@ -22,9 +22,9 @@ pub enum Source {
 /// 一张地图上一个已排期（或手工配置）的事件。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Event {
-    /// MetaForge 地图 id；适用于所有地图的手工事件为 `""`。
+    /// 地图 id；适用于所有地图的手工事件为 `""`。
     pub map: String,
-    /// MetaForge 事件名，[`event_bits`] 的键。
+    /// 事件规范名，[`event_bits`] 的键。
     pub name: String,
     /// 国服列表给出的事件名；保留它，面板才能显示没能对应上的事件。
     pub cn_name: String,
@@ -86,7 +86,7 @@ struct CnEntry {
 
 impl Schedule {
     /// 解析国服应答。
-    /// 地图 id 未知的条目被丢弃；事件名没有 MetaForge 对应名的条目保留国服名字，
+    /// 地图 id 未知的条目被丢弃；事件名没有规范名对应的条目保留国服名字，
     /// 以便 [`unknown_names`](Self::unknown_names) 报告。
     pub fn parse(body: &str, fetched: f64) -> Result<Self, String> {
         let resp: CnResponse =
@@ -240,7 +240,7 @@ fn entries(list: &[CnEntry]) -> Vec<Event> {
         .collect()
 }
 
-/// 国服 `mapId` → MetaForge 地图 id。Pendola Pass 没有国服 id。
+/// 国服 `mapId` → 我们的地图 id。Pendola Pass 没有国服 id。
 pub fn cn_map(cn_map_id: &str) -> Option<&'static str> {
     Some(match cn_map_id {
         "TheDam" => "dam",
@@ -253,7 +253,7 @@ pub fn cn_map(cn_map_id: &str) -> Option<&'static str> {
     })
 }
 
-/// 国服 `eventNameEn` → MetaForge 事件名；国服列表对九个事件用的是自己的英文名，
+/// 国服 `eventNameEn` → 事件规范名；国服列表对九个事件用的是自己的英文名，
 /// 其余名字双方一致。
 ///
 /// 首尾空白不算名字的一部分：列表发来的 `"Harvest Season "` 带一个尾随空格
@@ -274,7 +274,7 @@ pub fn cn_event(cn_event_name_en: &str) -> &str {
     }
 }
 
-/// 事件的国服显示名 → 它的 MetaForge 名。
+/// 事件的国服显示名 → 它的规范名。
 ///
 /// 图例的事件行显示国服显示名。当前排期列出了该事件时，用的是它自己的条目
 /// （其中带规范名）；这张表覆盖排期没有列出它的情况 —— 轮换陈旧或不同 ——
@@ -370,12 +370,16 @@ const MAPS: [&str; 7] = [
     "pendola-pass",
 ];
 
-/// MetaForge `eventConditions`：每张地图上，事件名 → 标记 `eventConditionMask` 的位下标。
+/// 事件位表：每张地图上，事件名 → 标记 `eventConditionMask` 的位下标。
 /// 第 0 位是「无事件」；没有掩码的标记始终存在。未知的地图没有事件表，所以它的标记
 /// 都不按事件过滤。
 ///
 /// Pendola Pass 的第 18 位（872 行，`snowblind_*`）是故意不映射的：它的事件未获确认，
 /// 而未映射的位绝不能隐藏标记。
+///
+/// 2026-12-20 复核：公开排期里 Snowblind 与 Ceasefire 都在彭多拉山口，但位映射
+/// （`eventConditions`）取不到，位 18 属于哪一个仍无法确定。国服排期覆盖 6 张图、独缺
+/// FrozenTrail，所以即便映射了也永远判不出该事件 —— 详见 `docs/KINDS.md` 的备注。
 pub fn event_bits(map: &str) -> &'static [(&'static str, u8)] {
     match map {
         "dam" => DAM,

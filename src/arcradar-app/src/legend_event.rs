@@ -153,7 +153,7 @@ pub fn event_name_of_line(line: &str, schedule: Option<&Schedule>, _map: &str) -
     None
 }
 
-/// OCR 读出的图例各行所指的事件：国服显示名、它的 MetaForge 名称，以及这张地图的事件位
+/// OCR 读出的图例各行所指的事件：国服显示名、它的规范名称，以及这张地图的事件位
 /// （这张地图的表里没有它的位时为空 —— 那时它只是指明了模式）。
 ///
 /// 每一行先与排期里的国服名称匹配（排期条目自带规范名称），再与 [`cn_event_name`] 匹配。
