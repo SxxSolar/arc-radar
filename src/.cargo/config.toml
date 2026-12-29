@@ -1,0 +1,20 @@
+# 本文件里的路径都相对「仓库根目录」（即 src/ 的上一级），换一台机器或换一个 checkout 不用改。
+# 同名环境变量优先于这里的值；clang / libclang 来自 MSVC Build Tools（组件 VC.Llvm.Clang），
+# 通常在下面的默认位置，不在时用环境变量 LIBCLANG_PATH / CLANG_PATH 指过去。
+#
+# 静态 OpenCV 用 tools/build_opencv.cmd 构建：脚本把 <仓库根>/.toolchain/opencv 当作安装目录。
+# relative = true：下面两个路径相对本文件所在的 src/ 目录，展开成绝对路径后再交给 opencv crate，
+# 这样无论从哪个包目录启动构建都指向同一处。
+[env]
+LIBCLANG_PATH = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin'
+CLANG_PATH = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin\clang.exe'
+OPENCV_INCLUDE_PATHS = { value = '../.toolchain/opencv/include', relative = true }
+OPENCV_LINK_PATHS = { value = '../.toolchain/opencv/x64/vc17/staticlib', relative = true }
+# 按依赖的逆序，再接上随 OpenCV 一起编出来的图像编解码库。不带 `concrt`：它和静态的 libconcrt 冲突。
+OPENCV_LINK_LIBS = 'static=opencv_video4140,static=opencv_calib3d4140,static=opencv_imgcodecs4140,static=opencv_features2d4140,static=opencv_flann4140,static=opencv_imgproc4140,static=opencv_core4140,static=libjpeg-turbo,static=libpng,static=libtiff,static=libwebp,static=zlib,user32,gdi32,ole32,oleaut32,comdlg32,advapi32,shell32,ws2_32'
+OPENCV_DISABLE_PROBES = 'pkg_config,cmake,vcpkg_cmake,vcpkg'
+OPENCV_MSVC_CRT = 'static'
+
+# OpenCV 用静态 CRT 编出来的，Rust 这边也必须用静态 CRT。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

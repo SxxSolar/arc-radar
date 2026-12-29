@@ -1,0 +1,31 @@
+# Rust 构建产物
+target/
+
+# 数据包（随 Release 分发，不入库）
+/data/
+
+# 打包后的发行版
+/dist/
+
+# 运行时缓存与截屏
+cache/
+captures/
+screenshots/
+/screenshots/
+
+# Python 缓存与虚拟环境
+.venv/
+.venv-*/
+__pycache__/
+*.pyc
+
+# 本地临时文件、内部工具与配置
+.scratch/
+/tools-private/
+/.comet/
+
+# 数据生成工具（不入库、不上传）
+tools/cn-extract/
+
+# 构建工具链（OpenCV 源码、静态库、clang、NASM）
+.toolchain/

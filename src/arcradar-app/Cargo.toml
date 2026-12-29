@@ -1,0 +1,24 @@
+[package]
+name = "arcradar-app"
+description = "Capture, overlay and shell for ArcRadar"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "arcradar-app"
+path = "src/main.rs"
+
+[features]
+# 夹具画面（一张像游戏地图那样显示并移动的截图），用于在没有游戏时运行和测量应用。
+# Debug 构建总是带它；release 构建只有开启此特性才带，所以交付的可执行文件不带。
+fixture = []
+
+[dependencies]
+windows.workspace = true
+arcradar-core = { path = "../arcradar-core" }
+opencv.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zip = { version = "2", default-features = false, features = ["deflate"] }
