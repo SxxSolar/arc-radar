@@ -471,6 +471,50 @@ pub fn probe(
     Ok(t)
 }
 
+/// 对同一帧做局部光流精化：从 `prev` 出发强制跑光流拟合（跳过静止检查，也不用角点记忆收窄候选），
+/// 串联两轮 [`step_at`] 让扭曲起点跟着最新拟合走，把 SIFT 粗拟合留下的像素级残差一次收干净。
+///
+/// 给初锁采纳与初锁后的头两帧用：锁定第 0 帧必须直接贴合地图本身，而不是等跟踪器后续帧
+/// 慢慢逼近。只在已确认锁定的图层与视野内使用，图层归属校验仍由调用方负责。
+pub fn refine(
+    anchor: &Anchor,
+    frame_gray: &Mat,
+    work_scale: f64,
+    masks: &[Rect],
+    prev: Similarity,
+) -> opencv::Result<Option<Track>> {
+    let mut verified = Vec::new();
+    let Some(first) = step_at(
+        anchor,
+        frame_gray,
+        work_scale,
+        masks,
+        prev,
+        None,
+        LK_LEVELS,
+        None,
+        false,
+        &mut verified,
+    )?
+    else {
+        return Ok(None);
+    };
+    verified.clear();
+    let second = step_at(
+        anchor,
+        frame_gray,
+        work_scale,
+        masks,
+        first.transform,
+        None,
+        LK_LEVELS,
+        None,
+        false,
+        &mut verified,
+    )?;
+    Ok(Some(tag(second.unwrap_or(first), Attempt::All)))
+}
+
 /// 标明 `t` 是由哪种尝试产生的。静止帧什么都没跑，不管请求的是哪一种。
 fn tag(t: Track, attempt: Attempt) -> Track {
     Track {
@@ -1377,6 +1421,46 @@ mod tests {
         // 全对比度的那一帧被跟踪住，并且落在它被平移到的位置。
         let t = step(&anchor, &shifted(&g), 1.0, &[], prev, Some(&g), &mut Memory::new()).unwrap().expect("tracked");
         assert!((t.shift - 1.0 / 3.0).abs() < 0.15, "tracked shift {}, expected a third of a pixel", t.shift);
+    }
+
+    #[test]
+    fn refine_converges_a_perturbed_initial_lock_even_on_a_still_frame() {
+        let g = textured(800, 800);
+        let anchor = Anchor::new(&g, Rect::new(0, 0, 800, 800)).expect("anchor");
+        let truth = Similarity { scale: 1.2, tx: -60.0, ty: 35.0 };
+        let mut frame = Mat::new_rows_cols_with_default(800, 800, opencv::core::CV_8U, Scalar::all(0.0)).unwrap();
+        warp_affine(
+            &g,
+            &mut frame,
+            &transform_matrix(truth, 1.0),
+            Size::new(800, 800),
+            opencv::imgproc::INTER_LINEAR,
+            BORDER_REFLECT_101,
+            Scalar::all(0.0),
+        )
+        .expect("warp");
+
+        // 初锁粗拟合带了 (+6, -5) 像素平移误差：跟踪器因帧未变化判为 still 而直接返回 prev，
+        // 而 `refine` 跳过静止检查直接光流拟合，必须把 (+6, -5) 的偏差收掉。
+        let perturbed = Similarity { scale: truth.scale, tx: truth.tx + 6.0, ty: truth.ty - 5.0 };
+        let ordinary = step(&anchor, &frame, 1.0, &[], perturbed, Some(&frame), &mut Memory::new())
+            .unwrap()
+            .expect("still step returns prev");
+        assert!(ordinary.still);
+        assert!((ordinary.transform.tx - perturbed.tx).abs() < 1e-9);
+
+        let refined = refine(&anchor, &frame, 1.0, &[], perturbed)
+            .unwrap()
+            .expect("refine succeeds");
+        assert!(!refined.still);
+        assert!(refined.inliers >= MIN_INLIERS, "inliers {}", refined.inliers);
+        // 在参考图四角与中心量测屏幕投影误差，均须远小于扰动前的 6 px。
+        for (rx, ry) in [(100.0, 100.0), (500.0, 120.0), (150.0, 520.0), (450.0, 480.0), (300.0, 300.0)] {
+            let (ex, ey) = truth.to_screen(rx, ry);
+            let (gx, gy) = refined.transform.to_screen(rx, ry);
+            let err = (ex - gx).hypot(ey - gy);
+            assert!(err <= 2.0, "point ({rx},{ry}) error {err:.3} px > 2.0 after refine");
+        }
     }
 
     #[test]

@@ -350,6 +350,9 @@ pub struct Engine {
     /// 上一帧是否定位了地图或完成了锁定：叠加层已用那个变换重绘了标记，所以下一帧必须
     /// 与那次重绘区分开。
     after_located: bool,
+    /// 本次锁定已完成的跟踪定位步数（锁定采纳步记为第 1 步）：前 [`INITIAL_REFINE_LOCK_STEPS`]
+    /// 步内对静止帧再做局部光流精化，让初锁变换尽快收敛到像素级贴合，而不必等后续帧慢慢逼近。
+    lock_steps: u8,
     /// 上一次与地图另一图层比较的时间，按调用方的时钟。
     last_rival_at: f64,
     /// 跟踪路径上另一图层上一次拟合出的变换（参考图像素 → 地图视图相对屏幕像素）。下一次
@@ -380,6 +383,7 @@ impl Engine {
             last_work: None,
             track_memory: track::Memory::new(),
             after_located: false,
+            lock_steps: 0,
             last_rival_at: f64::NEG_INFINITY,
             rival_transform: None,
         }
@@ -467,6 +471,7 @@ impl Engine {
         self.last_work = None;
         self.track_memory.clear();
         self.after_located = false;
+        self.lock_steps = 0;
         self.forget_rival();
     }
 
@@ -1015,7 +1020,6 @@ impl Engine {
             tx: t.transform.tx + map_view.x0 as f64,
             ty: t.transform.ty + map_view.y0 as f64,
         };
-
         self.state = State::Locked;
         self.locked_key = Some(key.clone());
         self.last_key = Some(key.clone());
@@ -1030,10 +1034,26 @@ impl Engine {
         panels::inpaint(&mut work_filled, &filled)?;
         let sprites = to_work(&own.sprites, map_view, scale);
         panels::inpaint(&mut work_filled, &sprites)?;
+        // 初锁即做一次以采纳变换为起点的局部光流精化（强制光流，不走静止跳过），
+        // 让第 0 帧锁定就落在精化后的贴合位置；精化失败时沿用已验证的采纳变换，
+        // 不改变采纳门（稀疏参考图最小缩略图的采纳内点与外观条件完全不变）。
+        let mut refined = t.transform;
+        if let Some(extra) = track::refine(anchor, &work_filled, scale, &work_masks, t.transform)? {
+            if extra.inliers >= track::MIN_INLIERS && extra.residual <= track::MAX_RESIDUAL {
+                refined = extra.transform;
+            }
+        }
+        let screen = Similarity {
+            scale: refined.scale,
+            tx: refined.tx + map_view.x0 as f64,
+            ty: refined.ty + map_view.y0 as f64,
+        };
+        self.transform = Some(screen);
         self.last_work = Some(work_filled);
         // 采纳步骤校验了它跟踪的角点：拖动就从这些角点开始。
         self.track_memory = memory;
         self.after_located = true;
+        self.lock_steps = 1;
         out.layer = Some(candidate.layer);
         out.key = Some(key);
         out.match_ = Some(Match {
@@ -1432,9 +1452,9 @@ impl Engine {
             && stepped
                 .as_ref()
                 .is_some_and(|t| t.change.ratio() < track::REDRAW_RATIO);
-        let tracked = stepped.as_ref().is_some_and(|t| !t.still) && !redraw_only;
+        let mut tracked = stepped.as_ref().is_some_and(|t| !t.still) && !redraw_only;
         self.after_located = tracked;
-        let stepped = if redraw_only {
+        let mut stepped = if redraw_only {
             Some(track::Track::reference(
                 prev_rel,
                 scale,
@@ -1443,6 +1463,21 @@ impl Engine {
         } else {
             stepped
         };
+        // 初锁后的第 1、2 帧（lock_steps < INITIAL_REFINE_LOCK_STEPS）：若常规跟踪因静止或
+        // 叠加层重绘而沿用了旧变换，且与已定位帧之间的画面变化低于重绘噪声量级（没有拖动/切层），
+        // 再跑一次光流精化，把初锁残余偏差收干净。真实移动帧仍由常规光流跟踪并做图层校验。
+        if self.lock_steps < INITIAL_REFINE_LOCK_STEPS {
+            self.lock_steps = self.lock_steps.saturating_add(1);
+            if stepped.as_ref().is_some_and(|t| t.change.ratio() < track::REDRAW_RATIO) {
+                if let Some(extra) = track::refine(anchor, &work_filled, scale, &work_masks, prev_rel)? {
+                    if extra.inliers >= track::MIN_INLIERS && extra.residual <= track::MAX_RESIDUAL {
+                        self.after_located = true;
+                        tracked = true;
+                        stepped = Some(extra);
+                    }
+                }
+            }
+        }
         // 这一帧显示的是已锁定的图层吗？光流把建筑轮廓的角点从某一图层的参考图拟合到另一
         // 图层的视图上，和拟合到它自己的一样好，所以单凭拟合分不清图层切换与平移。每个
         // 已定位的帧也要与地图的另一图层比较 —— 按它自己的条件拟合 —— 显示另一图层更好的
@@ -1552,6 +1587,9 @@ impl Engine {
 fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
 }
+
+/// 初锁采纳步记为第 1 步；`lock_steps` 小于此上界时对静止帧继续光流精化（覆盖锁定后第 1、2 帧）。
+pub const INITIAL_REFINE_LOCK_STEPS: u8 = 3;
 
 /// 地图视图中心在一步内可以移动多远而仍运行图层校验，屏幕像素。超过它，叠加层自己的
 /// 掩膜就过期了，外观度量说明的更多是运动而不是图层。

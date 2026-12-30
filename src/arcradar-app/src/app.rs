@@ -1991,29 +1991,32 @@ impl App {
             map_zh: &|m| self.map_zh_of(m),
         });
 
-        let pos = {
-            let r = self.output.rect;
-            let in_map = map.is_some();
-            let screen = (r.left, r.top, r.right, r.bottom);
-            let map_window = if in_map {
-                self.last_panels.map(|p| (p.window.x0 + r.left, p.window.y0 + r.top, p.window.x1 + r.left, p.window.y1 + r.top))
-            } else {
-                None
-            };
-            let legend = if in_map {
-                self.last_panels.and_then(|p| p.legend).map(|l| {
-                    (l.left + r.left, l.top + r.top, l.left + r.left + 240, l.bottom + r.top)
-                })
-            } else {
-                None
-            };
-            let default = event_hud::default_hud_pos(screen, map_window, legend, layout.width, layout.height);
-            event_hud::resolve_position(self.config.event_hud.position, layout.width, layout.height, &self.work_areas(), default)
-        };
-
         // 固定外框尺寸：未用到的底部区域在 DirectComposition 预乘 alpha 下完全透明，不产生视觉边距；
         // 内容增减不销毁重建窗口，从而避免频繁创建 D2D/DComp 表面并保证 LWA_ALPHA 状态稳定。
         const FIXED_H: i32 = 480;
+        // 位置一次算好再移动窗口：地图窗口开着（含重锁中 map 暂为 None）时沿用地图内默认锚点，
+        // 避免识别瞬时丢失导致悬浮窗在图例旁与桌面默认位之间来回跳；地图窗口关闭（回桌面）后
+        // 一次切到桌面安全默认位。用户拖过的 position 为 Some 时两种状态位置都不变。
+        let pos = {
+            let r = self.output.rect;
+            let map_window_open = self.map_open;
+            let screen = (r.left, r.top, r.right, r.bottom);
+            let map_window = self.last_panels.map(|p| (p.window.x0 + r.left, p.window.y0 + r.top, p.window.x1 + r.left, p.window.y1 + r.top));
+            let legend = self.last_panels.and_then(|p| p.legend).map(|l| {
+                (l.left + r.left, l.top + r.top, l.left + r.left + 240, l.bottom + r.top)
+            });
+            event_hud::hud_position(
+                self.config.event_hud.position,
+                map_window_open,
+                screen,
+                map_window,
+                legend,
+                &self.work_areas(),
+                layout.width,
+                FIXED_H,
+            )
+        };
+
         if self.event_hud.is_none() {
             match Overlay::create_event_hud(
                 self.capture.device(),

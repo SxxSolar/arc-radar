@@ -324,6 +324,32 @@ pub fn default_hud_pos(
     (raw_x.clamp(min_x, max_x), raw_y.clamp(screen.1 + 8, max_y))
 }
 
+/// 根据当前已识别地图选择主标题：未进图或未识别（`None` 或空串）时固定为「事件排期」，
+/// 不依赖本局 OCR 图例或上一张地图的残留名称。
+pub fn title_for_map(map: Option<&str>, map_zh: &dyn Fn(&str) -> String) -> String {
+    match map.filter(|m| !m.is_empty()) {
+        Some(m) => map_zh(m),
+        None => "事件排期".to_string(),
+    }
+}
+
+/// 计算悬浮窗目标桌面坐标：已保存的用户拖动位置在任意地图开关状态下优先（只要仍落在某块
+/// 工作区可见范围内），未拖动时按地图内/桌面默认位置一次算好并夹紧到工作区内。
+pub fn hud_position(
+    saved: Option<[i32; 2]>,
+    map_window_open: bool,
+    screen: (i32, i32, i32, i32),
+    map_window: Option<(i32, i32, i32, i32)>,
+    legend: Option<(i32, i32, i32, i32)>,
+    work_areas: &[(i32, i32, i32, i32)],
+    hud_w: i32,
+    hud_h: i32,
+) -> (i32, i32) {
+    let (mw, lg) = if map_window_open { (map_window, legend) } else { (None, None) };
+    let default = default_hud_pos(screen, mw, lg, hud_w, hud_h);
+    resolve_position(saved, hud_w, hud_h, work_areas, default)
+}
+
 /// 构建悬浮窗场景的输入。所有数据都是借用，纯函数输出 [`HudLayout`]。
 pub struct HudInput<'a> {
     /// 已识别的当前地图 id（`None` 表示未进图或未识别地图）。
@@ -388,11 +414,7 @@ pub fn build_layout(input: &HudInput<'_>) -> HudLayout {
 
     let mut y = 12.0f32;
     // 标题行：当前地图中文名，未进图显示「事件排期」。
-    let title = input
-        .map
-        .filter(|m| !m.is_empty())
-        .map(|m| (input.map_zh)(m))
-        .unwrap_or_else(|| "事件排期".to_string());
+    let title = title_for_map(input.map, input.map_zh);
     let sched_state = input.schedule.map(|s| s.state());
     let status = match (&input.schedule, sched_state) {
         (None, _) | (_, Some(Source::Unavailable)) => "排期不可用",
@@ -1147,6 +1169,60 @@ mod tests {
         let pos = default_hud_pos((0, 0, 1920, 1080), None, None, HUD_WIDTH, 420);
         assert!(pos.0 >= 0 && pos.0 + HUD_WIDTH <= 1920);
         assert!(pos.1 + 420 <= 1080 - 100);
+    }
+
+    #[test]
+    fn unidentified_map_title_is_schedule_and_default_pos_stays_in_work_area() {
+        let now = 1_000_000i64;
+        let s = Schedule {
+            server_time_ms: now,
+            vote_counting: false,
+            ongoing: vec![ev("dam", "Harvester", "收割者", now - 60_000, now + 600_000, false)],
+            upcoming: vec![ev("blue-gate", "Lush Blooms", "收获季节", now + 600_000, now + 1_800_000, false)],
+            fetched: 0.0,
+            reachable: true,
+        };
+        // 即使残留了上一张地图的本局 OCR（seen_event 属于 dam），只要 map 为 None，
+        // 标题与副标状态都必须是「事件排期」与排期状态，不得残留「大坝战场」或「本局图例」。
+        for seen in [None, Some(("dam", "收获季节", &[2u8, 6u8][..]))] {
+            for map in [None, Some("")] {
+                let layout = build_layout(&HudInput {
+                    map,
+                    seen_event: seen,
+                    schedule: Some(&s),
+                    now_ms: now,
+                    followed: &[],
+                    unlocked: false,
+                    map_zh: &map_zh,
+                });
+                let texts: Vec<&str> = layout.scene.texts.iter().map(|t| t.text.as_str()).collect();
+                assert_eq!(texts.first().copied(), Some("事件排期"), "{texts:?}");
+                assert!(!texts.contains(&"大坝战场"), "{texts:?}");
+                assert!(texts.contains(&"按排期"), "{texts:?}");
+                assert!(!texts.contains(&"本局图例"), "{texts:?}");
+            }
+        }
+        assert_eq!(title_for_map(None, &map_zh), "事件排期");
+        assert_eq!(title_for_map(Some("dam"), &map_zh), map_zh("dam"));
+
+        let hud_h = 480;
+        for (sw, sh) in [(1920, 1080), (3440, 1440)] {
+            let wa = (0, 0, sw, sh);
+            for work_areas in [vec![wa], vec![(0, 0, 800, 600), wa]] {
+                let pos = hud_position(None, false, wa, None, None, &work_areas, HUD_WIDTH, hud_h);
+                let (l, t, r, b) = wa;
+                assert!(pos.0 >= l && pos.1 >= t, "{sw}x{sh}: {pos:?} outside {wa:?}");
+                assert!(pos.0 + HUD_WIDTH <= r && pos.1 + hud_h <= b, "{sw}x{sh}: {pos:?} exceeds {wa:?}");
+                assert!(pos.1 + hud_h <= sh - 100, "{sw}x{sh}: {pos:?} below safe bottom");
+            }
+            // 用户拖过的位置在开图、关图、重锁（map_window_open=true 但 legend 暂缺）下都不变。
+            let custom = [sw - 900, sh - 700];
+            for open in [false, true] {
+                let legend = (sw - 420, 200, sw - 180, 800);
+                let got = hud_position(Some(custom), open, (0, 0, sw, sh), Some((44, 100, sw - 200, sh - 100)), Some(legend), &[wa], HUD_WIDTH, hud_h);
+                assert_eq!(got, (custom[0], custom[1]), "custom pos moved when map_window_open={open}");
+            }
+        }
     }
 
     #[test]
