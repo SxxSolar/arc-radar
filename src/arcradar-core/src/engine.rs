@@ -85,7 +85,15 @@ pub struct Frame {
     /// 才读帧的调用方，必须把下一帧也读进来，否则第二次落空永远不会到来。
     pub gate_hit: bool,
     /// 已锁定的参考图，按 key 给出。
+    ///
+    /// 只在当前确实处于锁定状态（存在可用的变换与几何）时为 `Some`；跟丢或图层切换导致
+    /// 失去锁定的一帧起立即为 `None`，调用方不得再用旧变换绘制点位。
     pub key: Option<String>,
+    /// 与 `key` 对应的锁定参考图图层索引；未锁定时为 `None`。
+    ///
+    /// 图层索引始终从锁定的参考图 `key` 解析，保证调用方按这一图层筛选点位时绝不会把
+    /// 另一层的点位配到当前参考图的变换上。
+    pub layer: Option<u32>,
     /// 锁定或上一次跟踪步骤的结果。
     pub match_: Option<Match>,
     /// 在这一帧上量出的面板范围与地图窗口。
@@ -213,7 +221,11 @@ impl Slot {
             let anchor = if candidate.corners.is_empty() {
                 Anchor::new(&candidate.gray, candidate.pic).ok()
             } else {
-                Some(Anchor::from_corners(&candidate.gray, candidate.pic, &candidate.corners))
+                Some(Anchor::from_corners(
+                    &candidate.gray,
+                    candidate.pic,
+                    &candidate.corners,
+                ))
             };
             Ok(Arc::new(Loaded { candidate, anchor }))
         });
@@ -263,7 +275,11 @@ impl Pool {
 
 /// 槽位中的参考图，首次使用时加载。失败的加载不缓存：槽位会离开池，所以下一个调用方
 /// 会再试一次。
-fn load_slot(source: &dyn RefSource, pool: &Mutex<Pool>, slot: &Arc<Slot>) -> Result<Arc<Loaded>, String> {
+fn load_slot(
+    source: &dyn RefSource,
+    pool: &Mutex<Pool>,
+    slot: &Arc<Slot>,
+) -> Result<Arc<Loaded>, String> {
     let result = slot.get(source);
     if result.is_err() {
         if let Ok(mut p) = pool.lock() {
@@ -302,8 +318,13 @@ pub struct Engine {
     /// 上一帧的尺寸，用来在尺寸变化时重建布局。
     size: Option<(i32, i32)>,
     layout: Option<Layout>,
-    /// 上次匹配的参考图，下次最先尝试。
+    /// 当前持有有效锁定的参考图 key：只在 `state == State::Locked` 且 `transform` 非空时非空。
+    /// 跟丢或重置时立即清空，与仅用于探测排序的 `last_key` 分开。
+    locked_key: Option<String>,
+    /// 上次匹配的参考图，下次最先尝试（搜索顺序记忆，不代表当前已锁定）。
     last_key: Option<String>,
+    /// 小尺度稀疏参考图的预缩小特征缓存（`rs`、对应参考图特征），避免每帧重复缩放与 SIFT。
+    compact_refs: std::collections::HashMap<String, Vec<(f64, lock::Reference)>>,
     /// 锁定被采纳的那张参考图的世界几何。随锁定一起保存，而不是回头从池里读：池只保留
     /// [`POOL_CAPACITY`] 张参考图，而加载资源包每个 key 的预热线程（分析入口）可能在锁定
     /// 仍然成立时把已锁定的那张挤掉 —— 在离线航天港那一帧上跑 `--analyze`，三次里有两次
@@ -346,7 +367,9 @@ impl Engine {
             gate: Gate::new(),
             size: None,
             layout: None,
+            locked_key: None,
             last_key: None,
+            compact_refs: std::collections::HashMap::new(),
             locked_geo: None,
             tried: Vec::new(),
             search: Search::Sweeping,
@@ -395,22 +418,63 @@ impl Engine {
     }
 
     /// 已锁定参考图的 key。
+    ///
+    /// 只在引擎确实持有有效锁定（`state == Locked` 且 `transform` 与 `locked_geo` 都在）时
+    /// 返回 `Some`。跟丢、图层失配或回到未锁定探测态时立即返回 `None`，调用方不能再用
+    /// 上一张参考图的 key 或变换去投影点位。
     pub fn key(&self) -> Option<&str> {
-        self.last_key.as_deref()
+        if self.state == State::Locked && self.transform.is_some() && self.locked_geo.is_some() {
+            self.locked_key.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// 当前锁定参考图的图层索引；未锁定时为 `None`。
+    ///
+    /// 点位筛选必须传入这个图层索引（它与 `key()` 属于同一张锁定参考图），绝不能用
+    /// 外部猜测或旧面板的图层索引去配 `transform()`。
+    pub fn layer(&self) -> Option<u32> {
+        self.key()
+            .and_then(|k| self.source.info(k))
+            .map(|i| i.layer)
     }
 
     /// 已锁定参考图的世界几何，用于投影标记。
     pub fn geo(&self) -> Option<Geo> {
-        if self.state == State::Locked {
+        if self.state == State::Locked && self.transform.is_some() {
             self.locked_geo
         } else {
             None
         }
     }
 
-    /// 当前变换，参考图像素到屏幕像素。
+    /// 当前变换，参考图像素到屏幕像素。未锁定或锁定失效时为 `None`。
     pub fn transform(&self) -> Option<Similarity> {
-        self.transform
+        if self.state == State::Locked {
+            self.transform
+        } else {
+            None
+        }
+    }
+
+    /// 清空当前持有的锁定字段，不改动未锁定搜索的轮次进度（`tried` / `search`）。
+    fn drop_lock_fields(&mut self) {
+        self.state = State::Idle;
+        self.locked_key = None;
+        self.locked_geo = None;
+        self.transform = None;
+        self.last_work = None;
+        self.track_memory.clear();
+        self.after_located = false;
+        self.forget_rival();
+    }
+
+    /// 立即放弃当前锁定：清空锁定字段并重新开始一轮参考图搜索。
+    /// `last_key` 保留为探测顺序的优先提示，但不再对调用方暴露为已锁定。
+    fn clear_lock(&mut self) {
+        self.drop_lock_fields();
+        self.reset_search();
     }
 
     /// 在后台线程上加载参考图及其跟踪角点，这样第一次锁定其中某张时不必付出解码图像和
@@ -517,11 +581,60 @@ impl Engine {
         let t2 = Instant::now();
         match self.state {
             State::Idle => {
-                self.try_lock(frame, &lay, &map_view, &masks, now, own, &mut out)?;
+                self.drop_lock_fields();
+                self.try_lock(
+                    frame,
+                    &lay,
+                    &map_view,
+                    &panels.window,
+                    &masks,
+                    now,
+                    own,
+                    &mut out,
+                )?;
             }
             State::Locked => {
                 self.track(frame, &map_view, &masks, own, now, &mut out)?;
             }
+        }
+        // 输出自洽铁律：任何可绘制的状态（`key` 非空或 `transform` 非空）都必须来自同一个
+        // 有效锁定，且图层索引只从锁定参考图 `key` 解析。绝不允许 `key == None` 还留着
+        // 可投影的旧 `transform` / `match_`，也不允许锁定 key 的图层与 `layer` 不一致。
+        if self.state != State::Locked {
+            self.drop_lock_fields();
+        }
+        if self.state == State::Locked {
+            let lk = self
+                .locked_key
+                .clone()
+                .filter(|_| self.locked_geo.is_some() && self.transform.is_some());
+            match lk {
+                Some(k) => {
+                    let layer = self.source.info(&k).map(|i| i.layer);
+                    self.last_key = Some(k.clone());
+                    out.key = Some(k);
+                    out.layer = layer;
+                    if out.match_.is_none() {
+                        if let Some(t) = self.transform {
+                            out.match_ = Some(Match {
+                                transform: t,
+                                inliers: 0,
+                            });
+                        }
+                    }
+                }
+                None => {
+                    self.clear_lock();
+                    out.key = None;
+                    out.layer = None;
+                    out.match_ = None;
+                    out.track = None;
+                }
+            }
+        } else {
+            out.key = None;
+            out.layer = None;
+            out.match_ = None;
         }
         stages[2] = ms(t2);
 
@@ -538,27 +651,16 @@ impl Engine {
             ..Frame::default()
         };
         if !open {
-            self.state = State::Idle;
-            self.transform = None;
-            self.last_work = None;
-            self.track_memory.clear();
-            self.after_located = false;
-            self.forget_rival();
-            self.reset_search();
+            self.clear_lock();
         }
         Ok(out)
     }
 
     fn reset_all(&mut self) {
-        self.state = State::Idle;
+        self.clear_lock();
         self.gate.reset();
         self.layout = None;
-        self.transform = None;
-        self.last_work = None;
-        self.track_memory.clear();
-        self.after_located = false;
-        self.forget_rival();
-        self.reset_search();
+        self.compact_refs.clear();
     }
 
     /// 忘掉另一图层上一次拟合出的变换：已锁定图层换了或丢了之后，它不再对应任何东西，下一次
@@ -582,7 +684,11 @@ impl Engine {
             self.tried.push(key.to_string());
         }
         // 探测命中但未能采纳的一次要付一次完整的确认，所以等得更久。
-        self.reprobe_gap = if hit { REPROBE_GAP_ADOPT_S } else { REPROBE_GAP_S };
+        self.reprobe_gap = if hit {
+            REPROBE_GAP_ADOPT_S
+        } else {
+            REPROBE_GAP_S
+        };
     }
 
     /// 每个节拍按排序顺序探测一次，然后确认并过采纳关。
@@ -591,6 +697,7 @@ impl Engine {
         frame: &Mat,
         lay: &Layout,
         map_view: &Rect,
+        window: &Rect,
         masks: &[Rect],
         now: f64,
         own: &SelfCapture,
@@ -677,7 +784,13 @@ impl Engine {
             }
         };
         let t_probe = Instant::now();
-        let mut hit = lock::match_frame(&probe_masked, probe_scale, &reference, PROBE_INLIERS, PROBE_FEATURES)?;
+        let mut hit = lock::match_frame(
+            &probe_masked,
+            probe_scale,
+            &reference,
+            PROBE_INLIERS,
+            PROBE_FEATURES,
+        )?;
         // 在 640 px 下落空还不算落空。最广缩放下缩小后剩下的关键点太少，不足以匹配 ——
         // 蓝门地下视图在 640 px 下只有 68 个（2026-12-15）—— 而同一帧在确认尺寸下仍能拟合
         // 出正确的图层（17 个内点）。因此 `whole` 参考图在放弃该 key 之前会在确认尺寸下
@@ -689,7 +802,12 @@ impl Engine {
         // 图，而为它们各自再检测一次特征，在 1280 px 下每次要花 80–150 ms（2026-12-15）。
         let mut deep = false;
         let mut confirm_features: Option<lock::FrameFeatures> = None;
-        if hit.is_none() && matches!(key.rsplit_once('_').map(|(_, spec)| spec), Some("whole") | Some("full")) {
+        if hit.is_none()
+            && matches!(
+                key.rsplit_once('_').map(|(_, spec)| spec),
+                Some("whole") | Some("full")
+            )
+        {
             let (w, s) = working(frame, map_view, CONFIRM_SIZE)?;
             let mut m = w.clone();
             let wm = to_work(masks, map_view, s);
@@ -700,7 +818,22 @@ impl Engine {
             confirm_features = Some(ff);
         }
         let mut lock_stages = [ms(t_probe), 0.0, 0.0, 0.0];
-        if hit.is_none() {
+        // 特征稀疏、非黑内容只占整图一小块的 `whole` 参考图（如蓝门地下缩到最小后矿洞只占
+        // 约 190×220 屏幕像素、尺度约 0.27）：原图特征尺度远大于屏幕缩略图上的特征，普通
+        // SIFT 在 640 / 1280 px 下只有零星假内点。对这类参考图再用两组预缩小特征在更大的
+        // 探测工作图上匹配，只有两组尺度的相似变换互相印证（尺度差 ≤ 4%，平移差 ≤ 25 px）
+        // 才当作一次探测命中，随后仍必须过光流跟踪、尺度与对手图层校验。
+        let mut compact_hit: Option<Match> = None;
+        if hit.is_none()
+            && matches!(
+                key.rsplit_once('_').map(|(_, spec)| spec),
+                Some("whole") | Some("full")
+            )
+            && reference.keypoints.len() < SPARSE_REF_MAX_KEYPOINTS
+        {
+            compact_hit = self.compact_probe(frame, map_view, masks, &key)?;
+        }
+        if hit.is_none() && compact_hit.is_none() {
             self.missed(&key, false);
             out.note = Some(format!("probe miss: {key}"));
             return Ok(());
@@ -727,21 +860,30 @@ impl Engine {
         let work_masks = to_work(masks, map_view, scale);
         panels::zero(&mut masked, &work_masks)?;
         // 上面的深度重试已经检测出了正是这批特征（同一幅图、同一个缩放）；确认和另一图层的
-        // 拟合都需要它们。
+        // 拟合都需要它们。小尺度稀疏参考图探测已在更高分辨率工作图上确认过变换，此处复用
+        // 已检测的确认特征用于对手图层校验。
         let confirm_features = match confirm_features {
             Some(ff) => ff,
             None => lock::FrameFeatures::detect(&masked, CONFIRM_FEATURES)?,
         };
-        let m = match hit {
-            Some(h) if deep => h,
-            _ => match confirm_features.match_reference(scale, &candidate.reference, CONFIRM_INLIERS)? {
-                Some(m) => m,
-                None => {
-                    self.missed(&key, true);
-                    out.note = Some(format!("probe hit not confirmed: {key}"));
-                    return Ok(());
-                }
-            },
+        let m = if let Some(ch) = compact_hit {
+            ch
+        } else {
+            match hit {
+                Some(h) if deep => h,
+                _ => match confirm_features.match_reference(
+                    scale,
+                    &candidate.reference,
+                    CONFIRM_INLIERS,
+                )? {
+                    Some(m) => m,
+                    None => {
+                        self.missed(&key, true);
+                        out.note = Some(format!("probe hit not confirmed: {key}"));
+                        return Ok(());
+                    }
+                },
+            }
         };
         lock_stages[2] = ms(t_confirm);
         let screen = Similarity {
@@ -764,7 +906,9 @@ impl Engine {
         let adopted = track::step(anchor, &work, scale, &work_masks, rel, None, &mut memory)?;
         lock_stages[3] = ms(t_adopt);
         out.lock_stages = Some(lock_stages);
-        let Some(t) = adopted.filter(|t| t.inliers >= track::MIN_INLIERS && t.residual <= track::MAX_RESIDUAL) else {
+        let Some(t) = adopted
+            .filter(|t| t.inliers >= track::MIN_INLIERS && t.residual <= track::MAX_RESIDUAL)
+        else {
             self.missed(&key, true);
             out.note = Some(format!("lock not adopted: {key}"));
             return Ok(());
@@ -779,25 +923,92 @@ impl Engine {
         own_masks.extend(to_work(&own.filled, map_view, scale));
         own_masks.extend(to_work(&own.sprites, map_view, scale));
         let seen = track::appearance(anchor, &work, t.transform, scale, &own_masks)?;
-        let rival = if seen.is_some() {
-            // 确认刚刚在这幅图上检测出了这一帧的特征；另一图层直接用它们来拟合，
-            // 而不是把图像检测第三遍。
-            self.rival_appearance(&key, &masked, &work, scale, &own_masks, Some(&confirm_features))?
+        if compact_hit.is_some() {
+            // 小尺度稀疏参考图的缩略图采纳门：光流内点与残差已在上面通过；尺度下限放宽到
+            // 0.12，再拒绝尺度荒谬或对手图层在同一帧上有强 SIFT 拟合（≥ 50 内点且光流与
+            // 外观都明显更好）的情况，防止把地表或另一张地图误锁到稀疏参考图上。
+            let scale_ok =
+                t.transform.scale >= COMPACT_MIN_SCALE && t.transform.scale <= MAX_LOCK_SCALE;
+            let rival_strong =
+                self.rival_stronger_on_compact(&key, &work, &confirm_features, scale, &own_masks)?;
+            self.last_rival_at = now;
+            if !scale_ok || rival_strong {
+                self.missed(&key, true);
+                out.note = Some(format!(
+                    "lock not adopted, compact sparse candidate rejected: {key} (sift inliers {}, scale {:.4}, rival stronger {rival_strong})",
+                    m.inliers, t.transform.scale,
+                ));
+                return Ok(());
+            }
         } else {
-            None
-        };
-        self.last_rival_at = now;
-        if !layer_wins(seen, rival.as_ref().map(|(_, a)| a)) {
-            self.missed(&key, true);
-            let a = seen.unwrap_or_default();
-            let (rk, rb, rn) = rival
-                .as_ref()
-                .map_or(("-", 0.0, 0), |(k, a)| (k.as_str(), a.reference_correlation, a.reference_blocks));
-            out.note = Some(format!(
-                "lock not adopted, the other layer matches better: {key} (own corr_r {:.3}/{} blocks, {rk} {:.3}/{rn} blocks; mismatch {:.3}, correlation {:.3})",
-                a.reference_correlation, a.reference_blocks, rb, a.mismatch, a.correlation,
-            ));
-            return Ok(());
+            let rival = if seen.is_some() {
+                // 确认刚刚在这幅图上检测出了这一帧的特征；另一图层直接用它们来拟合，
+                // 而不是把图像检测第三遍。
+                self.rival_appearance(
+                    &key,
+                    &masked,
+                    &work,
+                    scale,
+                    &own_masks,
+                    Some(&confirm_features),
+                )?
+            } else {
+                None
+            };
+            self.last_rival_at = now;
+            // 弱候选与异常尺度拦截：少量 SIFT 内点落在相似局部建筑上时，`track::step` 会把共享轮廓
+            // 和地图上的图标当成匹配点拟合出上百个光流内点，但其尺度与参考图非黑内容外框都与真实
+            // 视图对不上（蓝门地表视图把 `blue-gate_0_whole` 压到 0.547 只有 35 个 SIFT 内点，外观
+            // mismatch 1.97；另一层真实拟合有 100+ 内点）。弱内点候选若外观绝对度量不成立或投出的
+            // 非黑内容覆盖不到窗口 60% 面积，拒绝采纳并继续搜索下一图层/参考图。
+            let pic_screen = {
+                let s = t.transform.scale;
+                let (tx, ty) = (
+                    t.transform.tx + map_view.x0 as f64,
+                    t.transform.ty + map_view.y0 as f64,
+                );
+                Rect::new(
+                    (candidate.pic.x0 as f64 * s + tx).floor() as i32,
+                    (candidate.pic.y0 as f64 * s + ty).floor() as i32,
+                    (candidate.pic.x1 as f64 * s + tx).ceil() as i32,
+                    (candidate.pic.y1 as f64 * s + ty).ceil() as i32,
+                )
+            };
+            let win_area = (window.width().max(0) as f64) * (window.height().max(0) as f64);
+            let inter = pic_screen.intersect(window);
+            let coverage = if win_area > 0.0 {
+                (inter.width().max(0) as f64 * inter.height().max(0) as f64) / win_area
+            } else {
+                0.0
+            };
+            let scale_ok = t.transform.scale >= 0.25 && t.transform.scale <= MAX_LOCK_SCALE;
+            let weak_reject = m.inliers < WEAK_LOCK_MIN_SIFT_INLIERS
+                && (seen.map_or(true, |a| !a.agrees() || a.mismatch > WEAK_LOCK_MAX_MISMATCH)
+                    || coverage < WEAK_LOCK_MIN_PIC_COVERAGE);
+            if !scale_ok || weak_reject {
+                self.missed(&key, true);
+                out.note = Some(format!(
+                    "lock not adopted, implausible scale or weak candidate: {key} (sift inliers {}, scale {:.4}, pic coverage {:.2}, appearance mismatch {:.3} correlation {:.3})",
+                    m.inliers,
+                    t.transform.scale,
+                    coverage,
+                    seen.map_or(f64::NAN, |a| a.mismatch),
+                    seen.map_or(f64::NAN, |a| a.correlation),
+                ));
+                return Ok(());
+            }
+            if !layer_wins(seen, rival.as_ref().map(|(_, a)| a)) {
+                self.missed(&key, true);
+                let a = seen.unwrap_or_default();
+                let (rk, rb, rn) = rival.as_ref().map_or(("-", 0.0, 0), |(k, a)| {
+                    (k.as_str(), a.reference_correlation, a.reference_blocks)
+                });
+                out.note = Some(format!(
+                    "lock not adopted, the other layer matches better: {key} (own corr_r {:.3}/{} blocks, {rk} {:.3}/{rn} blocks; mismatch {:.3}, correlation {:.3})",
+                    a.reference_correlation, a.reference_blocks, rb, a.mismatch, a.correlation,
+                ));
+                return Ok(());
+            }
         }
         let screen = Similarity {
             scale: t.transform.scale,
@@ -806,6 +1017,7 @@ impl Engine {
         };
 
         self.state = State::Locked;
+        self.locked_key = Some(key.clone());
         self.last_key = Some(key.clone());
         self.locked_geo = Some(candidate.geo);
         self.reset_search();
@@ -822,6 +1034,7 @@ impl Engine {
         // 采纳步骤校验了它跟踪的角点：拖动就从这些角点开始。
         self.track_memory = memory;
         self.after_located = true;
+        out.layer = Some(candidate.layer);
         out.key = Some(key);
         out.match_ = Some(Match {
             transform: screen,
@@ -838,7 +1051,11 @@ impl Engine {
         if let Some(l) = &self.last_key {
             out.push(l.clone());
         }
-        let last_map = self.last_key.as_deref().and_then(|k| self.source.info(k)).map(|i| i.map);
+        let last_map = self
+            .last_key
+            .as_deref()
+            .and_then(|k| self.source.info(k))
+            .map(|i| i.map);
         // 同一组内 `whole` 参考图排在前面：每层楼探测一次就足以认出一张地图，所以未知的
         // 地图要花十次探测而不是二十次。
         let rank = |k: &str| match k.rsplit_once('_').map(|(_, spec)| spec) {
@@ -852,7 +1069,9 @@ impl Engine {
                 continue;
             }
             match self.source.info(&k) {
-                Some(i) if last_map.as_deref() == Some(i.map.as_str()) => same.push((rank(&k), i.layer, k)),
+                Some(i) if last_map.as_deref() == Some(i.map.as_str()) => {
+                    same.push((rank(&k), i.layer, k))
+                }
                 _ => rest.push((rank(&k), k)),
             }
         }
@@ -861,6 +1080,155 @@ impl Engine {
         out.extend(same.into_iter().map(|(_, _, k)| k));
         out.extend(rest.into_iter().map(|(_, k)| k));
         out
+    }
+
+    /// 小尺度稀疏参考图的预缩小特征（`rs` 为参考图预缩放比例，特征坐标对应缩放后图像）。
+    fn compact_references(
+        &mut self,
+        key: &str,
+        gray: &Mat,
+    ) -> Result<&[(f64, lock::Reference)], String> {
+        if !self.compact_refs.contains_key(key) {
+            let mut list = Vec::new();
+            for rs in COMPACT_REF_RATIOS {
+                let w = (gray.cols() as f64 * rs).round() as i32;
+                let h = (gray.rows() as f64 * rs).round() as i32;
+                if w < 32 || h < 32 {
+                    continue;
+                }
+                let mut scaled = Mat::default();
+                resize(
+                    gray,
+                    &mut scaled,
+                    opencv::core::Size::new(w, h),
+                    0.0,
+                    0.0,
+                    INTER_AREA,
+                )
+                .map_err(|e| format!("compact resize {key}: {e}"))?;
+                let r = lock::Reference::detect(&scaled, COMPACT_REF_FEATURES)
+                    .map_err(|e| format!("compact features {key}: {e}"))?;
+                list.push((rs, r));
+            }
+            self.compact_refs.insert(key.to_string(), list);
+        }
+        Ok(self.compact_refs.get(key).map(Vec::as_slice).unwrap_or(&[]))
+    }
+
+    /// 对非黑内容只占整图一小块的稀疏参考图做两组预缩小尺度的交叉印证探测。
+    ///
+    /// 返回的变换已换算回确认工作尺寸（相对地图视图左上角），可直接作为确认拟合结果交给
+    /// 跟踪采纳步骤。两组尺度的内点均须 ≥ [`COMPACT_MIN_INLIERS`]，且尺度差 ≤ 4%、平移差
+    /// ≤ 25 屏幕像素；任一组不满足即视为落空，避免单组零星假内点触发误锁。
+    fn compact_probe(
+        &mut self,
+        frame: &Mat,
+        map_view: &Rect,
+        masks: &[Rect],
+        key: &str,
+    ) -> opencv::Result<Option<Match>> {
+        let (work, ws) = working(frame, map_view, COMPACT_PROBE_SIZE)?;
+        let mut masked = work.clone();
+        let wm = to_work(masks, map_view, ws);
+        panels::zero(&mut masked, &wm)?;
+        let ff = lock::FrameFeatures::detect(&masked, COMPACT_FRAME_FEATURES)?;
+        // 参考图灰度只用于提取两组预缩小特征，加载图像后缓存，后续帧不再重复解码/检测。
+        let gray = {
+            let loaded = match self.acquire(key) {
+                Ok(l) => l,
+                Err(_) => return Ok(None),
+            };
+            loaded.candidate.gray.clone()
+        };
+        let Ok(refs) = self.compact_references(key, &gray) else {
+            return Ok(None);
+        };
+        if refs.len() < 2 {
+            return Ok(None);
+        }
+        let mut hits: Vec<(f64, Match)> = Vec::new();
+        for (rs, rf) in refs {
+            let found = ff.match_reference(ws, rf, COMPACT_MIN_INLIERS)?;
+            if let Some(m) = found {
+                // 缩放后参考图像素 rs*x 对应原参考图像素 x：s_full = m.scale * rs，平移不变。
+                let full_scale = m.transform.scale * rs;
+                if !(COMPACT_MIN_SCALE..=MAX_LOCK_SCALE).contains(&full_scale) {
+                    continue;
+                }
+                hits.push((
+                    *rs,
+                    Match {
+                        transform: Similarity {
+                            scale: full_scale,
+                            tx: m.transform.tx,
+                            ty: m.transform.ty,
+                        },
+                        inliers: m.inliers,
+                    },
+                ));
+            }
+        }
+        if hits.len() < 2 {
+            return Ok(None);
+        }
+        let (a, b) = (&hits[0].1, &hits[1].1);
+        let scale_rel = (a.transform.scale - b.transform.scale).abs()
+            / a.transform.scale.max(b.transform.scale);
+        let shift = (a.transform.tx - b.transform.tx)
+            .abs()
+            .max((a.transform.ty - b.transform.ty).abs());
+        if scale_rel > COMPACT_MAX_SCALE_DIFF || shift > COMPACT_MAX_SHIFT_PX {
+            return Ok(None);
+        }
+        let best = if a.inliers >= b.inliers { *a } else { *b };
+        // `m.transform.tx` 已经按 `work_scale` 换算为地图视图相对屏幕像素，平移量无需缩放。
+        let _ = ws;
+        Ok(Some(Match {
+            transform: Similarity {
+                scale: best.transform.scale,
+                tx: best.transform.tx,
+                ty: best.transform.ty,
+            },
+            inliers: best.inliers,
+        }))
+    }
+
+    /// 小尺度稀疏候选的对手校验：对手图层必须在确认工作图上同时具备 ≥ 50 个 SIFT 内点、
+    /// 锚定光流跟随成功、且外观绝对度量成立、参考纹理相关性显著优于候选自身，才拒绝该候选。
+    fn rival_stronger_on_compact(
+        &self,
+        key: &str,
+        work: &Mat,
+        features: &lock::FrameFeatures,
+        scale: f64,
+        masks: &[Rect],
+    ) -> opencv::Result<bool> {
+        let Some(rival) = self.rival_key(key) else {
+            return Ok(false);
+        };
+        let Ok(loaded) = self.acquire(&rival) else {
+            return Ok(false);
+        };
+        let Some(anchor) = loaded.anchor.as_ref() else {
+            return Ok(false);
+        };
+        let Some(m) = features.match_reference(
+            scale,
+            &loaded.candidate.reference,
+            WEAK_LOCK_MIN_SIFT_INLIERS,
+        )?
+        else {
+            return Ok(false);
+        };
+        let mut memory = track::Memory::new();
+        let Some(t) = track::step(anchor, work, scale, masks, m.transform, None, &mut memory)?
+        else {
+            return Ok(false);
+        };
+        let app = track::appearance(anchor, work, t.transform, scale, masks)?;
+        // 对手不仅要有强拟合，自身绝对外观也要通过（普通地表图层对同轮廓的另一层视图
+        // mismatch 常达 0.3–0.6，单凭光流内点会误判）。
+        Ok(app.is_some_and(|a| a.agrees()))
     }
 
     /// 与 `key` 同一张地图、同一规格的另一图层，如果来源里有的话。
@@ -910,7 +1278,13 @@ impl Engine {
         };
         let m = match features {
             Some(ff) => ff.match_reference(scale, &loaded.candidate.reference, RIVAL_INLIERS)?,
-            None => lock::match_frame(work_masked, scale, &loaded.candidate.reference, RIVAL_INLIERS, CONFIRM_FEATURES)?,
+            None => lock::match_frame(
+                work_masked,
+                scale,
+                &loaded.candidate.reference,
+                RIVAL_INLIERS,
+                CONFIRM_FEATURES,
+            )?,
         };
         let Some(m) = m else {
             return Ok(None);
@@ -961,7 +1335,9 @@ impl Engine {
         // `probe` 不做静止检查（这一帧已经被已锁定图层的跟踪判为「不是静止」了），也不重试：
         // 另一图层站不住时 `step` 的四次尝试要 93 ms，而地图在那期间继续移动。
         let stepped = track::probe(anchor, work, scale, masks, start)?;
-        let Some(t) = stepped.filter(|t| !t.still && t.inliers >= RIVAL_INLIERS && t.residual <= track::MAX_RESIDUAL) else {
+        let Some(t) = stepped.filter(|t| {
+            !t.still && t.inliers >= RIVAL_INLIERS && t.residual <= track::MAX_RESIDUAL
+        }) else {
             return Ok(None);
         };
         let Some(a) = track::appearance(anchor, work, t.transform, scale, masks)? else {
@@ -981,22 +1357,32 @@ impl Engine {
         now: f64,
         out: &mut Frame,
     ) -> opencv::Result<()> {
-        let (Some(key), Some(prev)) = (self.last_key.clone(), self.transform) else {
-            self.state = State::Idle;
+        let (Some(key), Some(prev)) = (
+            self.locked_key.clone().or_else(|| self.last_key.clone()),
+            self.transform,
+        ) else {
+            self.clear_lock();
+            out.note = Some("tracking lost, relocking (missing transform)".into());
             return Ok(());
         };
+        // 锁定 key 解析出的图层必须与引擎保存的参考图层信息一致：不一致直接判失配清锁。
+        if self.source.info(&key).is_none() {
+            self.clear_lock();
+            out.note = Some(format!(
+                "tracking lost, relocking (unknown reference {key})"
+            ));
+            return Ok(());
+        }
         let loaded = match self.acquire(&key) {
             Ok(l) => l,
             Err(e) => {
-                self.state = State::Idle;
-                self.transform = None;
+                self.clear_lock();
                 out.note = Some(e);
                 return Ok(());
             }
         };
         let Some(anchor) = loaded.anchor.as_ref() else {
-            self.state = State::Idle;
-            self.transform = None;
+            self.clear_lock();
             out.note = Some(format!("no tracking corners for {key}"));
             return Ok(());
         };
@@ -1042,11 +1428,18 @@ impl Engine {
         // 如果地图在动，就照常定位。
         let after_located = self.after_located;
         self.after_located = false;
-        let redraw_only = after_located && stepped.as_ref().is_some_and(|t| t.change.ratio() < track::REDRAW_RATIO);
+        let redraw_only = after_located
+            && stepped
+                .as_ref()
+                .is_some_and(|t| t.change.ratio() < track::REDRAW_RATIO);
         let tracked = stepped.as_ref().is_some_and(|t| !t.still) && !redraw_only;
         self.after_located = tracked;
         let stepped = if redraw_only {
-            Some(track::Track::reference(prev_rel, scale, prep_working + prep_fill))
+            Some(track::Track::reference(
+                prev_rel,
+                scale,
+                prep_working + prep_fill,
+            ))
         } else {
             stepped
         };
@@ -1062,7 +1455,10 @@ impl Engine {
         // 移走）—— 在合成的每帧 2 px 平移上，它的外观度量是 0.15-0.25，而静止时是 0.5 以上，
         // 校验因此一次又一次把正确的图层挤掉（2026-12-15）。图层校验针对的是正在被查看的
         // 地图；它快速移动时，已锁定的图层保持不变。
-        if let Some(t) = stepped.as_ref().filter(|t| !t.still && t.shift <= LAYER_CHECK_MAX_SHIFT) {
+        if let Some(t) = stepped
+            .as_ref()
+            .filter(|t| !t.still && t.shift <= LAYER_CHECK_MAX_SHIFT)
+        {
             let mut masks = work_masks.clone();
             masks.extend(to_work(&own.filled, map_view, scale));
             masks.extend(to_work(&own.sprites, map_view, scale));
@@ -1072,7 +1468,8 @@ impl Engine {
             // 通不过它们），以及在视图正被定位时每秒问一次（图层切换能通过它们：蓝门地下
             // 最广视图、锁定在地表参考图上时实测不匹配度 0.34、相关系数 0.39）。静止的地图
             // 不被定位，所以也不比较。
-            let due = seen.is_some_and(|a| !a.agrees()) || now - self.last_rival_at >= RIVAL_PERIOD_S;
+            let due =
+                seen.is_some_and(|a| !a.agrees()) || now - self.last_rival_at >= RIVAL_PERIOD_S;
             if seen.is_some() && due {
                 // 跟踪路径上用锚定光流拟合另一图层（`track::probe` 31–33 ms），而不是确认分辨率的
                 // SIFT（151–225 ms）或 `track::step` 的四次尝试（93 ms）：地图在那一步期间继续
@@ -1109,32 +1506,32 @@ impl Engine {
                 });
                 out.track_prep = [prep_working, prep_fill];
                 out.key = Some(key);
+                out.layer = Some(loaded.candidate.layer);
                 out.match_ = Some(Match {
                     transform: screen,
                     inliers: t.inliers,
                 });
             }
             None => {
-                // 跟丢：隐藏标记并重新锁定。那张参考图仍排在探测顺序的第一位。
-                self.state = State::Idle;
-                self.transform = None;
-                self.last_work = None;
-                self.track_memory.clear();
-                self.forget_rival();
-                self.reset_search();
+                // 跟丢：立刻清锁并隐藏标记，重新锁定。那张参考图仍排在探测顺序的第一位。
+                self.clear_lock();
                 out.note = Some(match (appearance, &rival) {
-                    (Some(a), Some((rk, ra))) if a.reference_correlation + LAYER_MARGIN < ra.reference_correlation => format!(
-                        "frame does not show the locked reference, relocking (own corr_r {:.3}/{} blocks + {:.2} < {rk} {:.3}/{} blocks; own mismatch {:.3}, correlation {:.3}; {rk} mismatch {:.3}, correlation {:.3})",
-                        a.reference_correlation,
-                        a.reference_blocks,
-                        LAYER_MARGIN,
-                        ra.reference_correlation,
-                        ra.reference_blocks,
-                        a.mismatch,
-                        a.correlation,
-                        ra.mismatch,
-                        ra.correlation
-                    ),
+                    (Some(a), Some((rk, ra)))
+                        if a.reference_correlation + LAYER_MARGIN < ra.reference_correlation =>
+                    {
+                        format!(
+                            "frame does not show the locked reference, relocking (own corr_r {:.3}/{} blocks + {:.2} < {rk} {:.3}/{} blocks; own mismatch {:.3}, correlation {:.3}; {rk} mismatch {:.3}, correlation {:.3})",
+                            a.reference_correlation,
+                            a.reference_blocks,
+                            LAYER_MARGIN,
+                            ra.reference_correlation,
+                            ra.reference_blocks,
+                            a.mismatch,
+                            a.correlation,
+                            ra.mismatch,
+                            ra.correlation
+                        )
+                    }
                     (Some(a), _) if !a.agrees() => format!(
                         "frame does not show the locked reference, relocking (mismatch {:.3}, correlation {:.3})",
                         a.mismatch, a.correlation
@@ -1150,7 +1547,6 @@ impl Engine {
         }
         Ok(())
     }
-
 }
 
 fn ms(since: Instant) -> f64 {
@@ -1160,6 +1556,29 @@ fn ms(since: Instant) -> f64 {
 /// 地图视图中心在一步内可以移动多远而仍运行图层校验，屏幕像素。超过它，叠加层自己的
 /// 掩膜就过期了，外观度量说明的更多是运动而不是图层。
 pub const LAYER_CHECK_MAX_SHIFT: f64 = 20.0;
+
+/// 确认内点低于该值时视为弱候选：必须同时通过外观绝对校验且投出的参考图内容覆盖
+/// 足够窗口面积，否则拒绝锁定（防止局部建筑特征把地图错锁到另一层参考图）。
+pub const WEAK_LOCK_MIN_SIFT_INLIERS: i32 = 50;
+/// 弱候选允许的最大外观不匹配度。
+pub const WEAK_LOCK_MAX_MISMATCH: f64 = 0.80;
+/// 弱候选投影出的参考图 `pic` 至少覆盖地图窗口的面积比例。
+pub const WEAK_LOCK_MIN_PIC_COVERAGE: f64 = 0.60;
+
+/// `whole` 参考图特征数低于该值时视为非黑内容稀疏的参考图，允许在缩略图上走预缩小交叉印证探测。
+pub const SPARSE_REF_MAX_KEYPOINTS: usize = 3500;
+/// 稀疏参考图预缩小探测的参考图缩放比例与探测工作图长边。
+pub const COMPACT_REF_RATIOS: [f64; 2] = [0.5, 0.3];
+pub const COMPACT_REF_FEATURES: i32 = 6000;
+pub const COMPACT_PROBE_SIZE: i32 = 2200;
+pub const COMPACT_FRAME_FEATURES: i32 = 6000;
+/// 每组预缩小特征的最少 RANSAC 内点数，以及两组拟合允许的最大分歧。
+pub const COMPACT_MIN_INLIERS: i32 = 10;
+pub const COMPACT_MAX_SCALE_DIFF: f64 = 0.04;
+pub const COMPACT_MAX_SHIFT_PX: f64 = 25.0;
+/// 缩略图锁定允许的最小与最大屏幕尺度（原参考图像素 → 屏幕像素）。
+pub const COMPACT_MIN_SCALE: f64 = 0.12;
+pub const MAX_LOCK_SCALE: f64 = 2.5;
 
 /// 另一图层的参考图纹理相关性要好多少，才放弃已锁定的图层。落在噪声带内的比较
 /// （在移动的帧上实测 0.153 对 0.240）不算图层切换的证据。
@@ -1179,7 +1598,9 @@ pub const LAYER_MARGIN: f64 = 0.20;
 fn layer_wins(own: Option<track::Appearance>, rival: Option<&track::Appearance>) -> bool {
     match (own, rival) {
         (Some(a), Some(b)) => {
-            if a.reference_blocks < track::REFERENCE_MIN_BLOCKS || b.reference_blocks < track::REFERENCE_MIN_BLOCKS {
+            if a.reference_blocks < track::REFERENCE_MIN_BLOCKS
+                || b.reference_blocks < track::REFERENCE_MIN_BLOCKS
+            {
                 true
             } else {
                 a.reference_correlation + LAYER_MARGIN >= b.reference_correlation
@@ -1226,7 +1647,12 @@ impl Drop for PoolGuard {
 pub fn working(frame: &Mat, map_view: &Rect, size: i32) -> opencv::Result<(Mat, f64)> {
     let crop = crate::frame::gray(
         frame,
-        opencv::core::Rect::new(map_view.x0, map_view.y0, map_view.width(), map_view.height()),
+        opencv::core::Rect::new(
+            map_view.x0,
+            map_view.y0,
+            map_view.width(),
+            map_view.height(),
+        ),
     )?;
     let (w, h) = (crop.cols() as f64, crop.rows() as f64);
     let scale = size as f64 / w.max(h);
@@ -1296,10 +1722,17 @@ mod tests {
 
     /// 一张有纹理的灰度图：没有纹理就没有特征，也没有角点。
     fn textured(w: i32, h: i32, seed: i32) -> Mat {
-        let mut m = Mat::new_rows_cols_with_default(h, w, opencv::core::CV_8U, opencv::core::Scalar::all(0.0)).unwrap();
+        let mut m = Mat::new_rows_cols_with_default(
+            h,
+            w,
+            opencv::core::CV_8U,
+            opencv::core::Scalar::all(0.0),
+        )
+        .unwrap();
         for y in 0..h {
             for x in 0..w {
-                let v = ((x * 37 + y * 17 + seed * 11) % 251) ^ ((x / 7 * 13 + y / 5 * 29 + seed) % 199);
+                let v = ((x * 37 + y * 17 + seed * 11) % 251)
+                    ^ ((x / 7 * 13 + y / 5 * 29 + seed) % 199);
                 *m.at_2d_mut::<u8>(y, x).unwrap() = v as u8;
             }
         }
@@ -1327,7 +1760,13 @@ mod tests {
         .unwrap();
         let out = e.step(&frame, 0.0, &SelfCapture::default()).unwrap();
         assert!(!out.open);
-        assert!(out.note.as_deref().is_some_and(|n| n.starts_with("map gate closed")), "{:?}", out.note);
+        assert!(
+            out.note
+                .as_deref()
+                .is_some_and(|n| n.starts_with("map gate closed")),
+            "{:?}",
+            out.note
+        );
         assert!(!e.is_locked());
     }
 
@@ -1425,8 +1864,15 @@ mod tests {
                 .expect("a new slot is empty");
         }
         assert_eq!(pool.entries.len(), POOL_CAPACITY);
-        assert!(!pool.entries.iter().any(|e| e.key == "ref0"), "the oldest entry is evicted");
-        assert!(pool.entries.iter().any(|e| e.key == format!("ref{}", POOL_CAPACITY + 1)));
+        assert!(
+            !pool.entries.iter().any(|e| e.key == "ref0"),
+            "the oldest entry is evicted"
+        );
+        assert!(
+            pool.entries
+                .iter()
+                .any(|e| e.key == format!("ref{}", POOL_CAPACITY + 1))
+        );
     }
 
     /// 一个会统计加载次数、并且故意放慢速度的来源。
@@ -1470,9 +1916,18 @@ mod tests {
         let warm = engine.prewarm(&["dam_0_whole".to_string()]);
         let mine = engine.acquire("dam_0_whole").expect("the reference loads");
         warm.join().expect("the prewarm thread finishes");
-        let again = engine.acquire("dam_0_whole").expect("the reference is loaded");
-        assert!(Arc::ptr_eq(&mine, &again), "both callers hold the same reference");
-        assert_eq!(loads.load(Ordering::SeqCst), 1, "the image must be decoded once");
+        let again = engine
+            .acquire("dam_0_whole")
+            .expect("the reference is loaded");
+        assert!(
+            Arc::ptr_eq(&mine, &again),
+            "both callers hold the same reference"
+        );
+        assert_eq!(
+            loads.load(Ordering::SeqCst),
+            1,
+            "the image must be decoded once"
+        );
     }
 
     #[test]
@@ -1481,7 +1936,11 @@ mod tests {
         let engine = counting_engine(&loads, Duration::ZERO);
         assert!(engine.acquire("no-such-reference").is_err());
         assert!(engine.acquire("no-such-reference").is_err());
-        assert_eq!(loads.load(Ordering::SeqCst), 2, "a failed load must be retried");
+        assert_eq!(
+            loads.load(Ordering::SeqCst),
+            2,
+            "a failed load must be retried"
+        );
     }
 
     #[test]
@@ -1496,14 +1955,24 @@ mod tests {
         // 每层楼探测一次就足以认出一张地图。
         assert_eq!(
             e.order(),
-            vec!["dam_0_whole", "blue-gate_0_detail", "dam_0_detail", "dam_1_detail"]
+            vec![
+                "dam_0_whole",
+                "blue-gate_0_detail",
+                "dam_0_detail",
+                "dam_1_detail"
+            ]
         );
         // 锁定在 dam_0_whole 之后：该 key 最先，然后是 dam 的其它图层与规格，最后是其它地图。
         let mut e = e;
         e.last_key = Some("dam_0_whole".into());
         assert_eq!(
             e.order(),
-            vec!["dam_0_whole", "dam_0_detail", "dam_1_detail", "blue-gate_0_detail"]
+            vec![
+                "dam_0_whole",
+                "dam_0_detail",
+                "dam_1_detail",
+                "blue-gate_0_detail"
+            ]
         );
     }
 
@@ -1526,8 +1995,16 @@ mod tests {
 
     #[test]
     fn the_layer_with_the_higher_reference_correlation_wins() {
-        let lower = track::Appearance { reference_correlation: 0.25, reference_blocks: 100, ..Default::default() };
-        let higher = track::Appearance { reference_correlation: 0.48, reference_blocks: 100, ..Default::default() };
+        let lower = track::Appearance {
+            reference_correlation: 0.25,
+            reference_blocks: 100,
+            ..Default::default()
+        };
+        let higher = track::Appearance {
+            reference_correlation: 0.48,
+            reference_blocks: 100,
+            ..Default::default()
+        };
         assert!(layer_wins(Some(higher), Some(&lower)));
         assert!(!layer_wins(Some(lower), Some(&higher)));
         // 没有对手的度量时，已锁定的图层保持不变。
@@ -1585,35 +2062,46 @@ mod tests {
         // （`rival_transform` 只会被 `rival_by_flow` 写）。
         let mut e = layered_engine();
         let own = e.acquire("dam_0_whole").expect("the reference loads");
-        let transform = Similarity { scale: 0.6, tx: 40.0, ty: 30.0 };
-        let frame = frame_of(&own.candidate.gray, transform, opencv::core::Size::new(700, 660));
+        let transform = Similarity {
+            scale: 0.6,
+            tx: 40.0,
+            ty: 30.0,
+        };
+        let frame = frame_of(
+            &own.candidate.gray,
+            transform,
+            opencv::core::Size::new(700, 660),
+        );
         assert!(e.rival_transform.is_none(), "nothing has been measured yet");
         let measured = e
             .rival_by_flow("dam_0_whole", &frame, 1.0, &[], transform)
             .unwrap()
             .expect("the other layer is measured on a frame of this map");
         assert_eq!(measured.0, "dam_1_whole");
-        assert!(e.rival_transform.is_some(), "the flow fit is remembered for the next check");
+        assert!(
+            e.rival_transform.is_some(),
+            "the flow fit is remembered for the next check"
+        );
         // 另一图层画在同一个轮廓上，所以它拟合出的变换落在这一帧的变换附近。
         let fitted = e.rival_transform.unwrap();
         assert!((fitted.scale - transform.scale).abs() < 0.05, "{fitted:?}");
-        assert!((fitted.tx - transform.tx).abs() < 25.0 && (fitted.ty - transform.ty).abs() < 25.0, "{fitted:?}");
+        assert!(
+            (fitted.tx - transform.tx).abs() < 25.0 && (fitted.ty - transform.ty).abs() < 25.0,
+            "{fitted:?}"
+        );
         // 而另一图层自己的外观在这一帧上不如已锁定图层：判图层的是外观，不是拟合成功。
-        let seen = track::appearance(
-            own.anchor.as_ref().unwrap(),
-            &frame,
-            transform,
-            1.0,
-            &[],
-        )
-        .unwrap()
-        .expect("the locked layer is judged");
+        let seen = track::appearance(own.anchor.as_ref().unwrap(), &frame, transform, 1.0, &[])
+            .unwrap()
+            .expect("the locked layer is judged");
         assert!(
             measured.1.reference_correlation < seen.reference_correlation,
             "another layer must not correlate better than the one on screen: rival {:?}, own {seen:?}",
             measured.1
         );
-        assert!(layer_wins(Some(seen), Some(&measured.1)), "the layer on screen keeps the lock");
+        assert!(
+            layer_wins(Some(seen), Some(&measured.1)),
+            "the layer on screen keeps the lock"
+        );
     }
 
     #[test]
@@ -1624,30 +2112,73 @@ mod tests {
         let other = e.acquire("dam_1_whole").expect("the other layer loads");
         let frame = frame_of(
             &other.candidate.gray,
-            Similarity { scale: 1.0, tx: -200_000.0, ty: -200_000.0 },
+            Similarity {
+                scale: 1.0,
+                tx: -200_000.0,
+                ty: -200_000.0,
+            },
             opencv::core::Size::new(700, 660),
         );
         let measured = e
-            .rival_by_flow("dam_0_whole", &frame, 1.0, &[], Similarity { scale: 1.0, tx: 0.0, ty: 0.0 })
+            .rival_by_flow(
+                "dam_0_whole",
+                &frame,
+                1.0,
+                &[],
+                Similarity {
+                    scale: 1.0,
+                    tx: 0.0,
+                    ty: 0.0,
+                },
+            )
             .unwrap();
-        assert!(measured.is_none(), "a frame the other layer does not stand on is not measured");
-        assert!(e.rival_transform.is_none(), "a failed fit is not remembered");
-        let own = track::Appearance { reference_correlation: 0.4, reference_blocks: 300, ..Default::default() };
+        assert!(
+            measured.is_none(),
+            "a frame the other layer does not stand on is not measured"
+        );
+        assert!(
+            e.rival_transform.is_none(),
+            "a failed fit is not remembered"
+        );
+        let own = track::Appearance {
+            reference_correlation: 0.4,
+            reference_blocks: 300,
+            ..Default::default()
+        };
         assert!(layer_wins(Some(own), measured.as_ref().map(|(_, a)| a)));
     }
 
     #[test]
     fn a_map_without_a_second_layer_is_never_measured() {
-        let mut e = Engine::with_candidates(vec![candidate("blue-gate_1_whole", "blue-gate", 1, textured(400, 400, 1))]);
+        let mut e = Engine::with_candidates(vec![candidate(
+            "blue-gate_1_whole",
+            "blue-gate",
+            1,
+            textured(400, 400, 1),
+        )]);
         let frame = frame_of(
             &textured(400, 400, 1),
-            Similarity { scale: 1.0, tx: 0.0, ty: 0.0 },
+            Similarity {
+                scale: 1.0,
+                tx: 0.0,
+                ty: 0.0,
+            },
             opencv::core::Size::new(400, 400),
         );
         assert!(
-            e.rival_by_flow("blue-gate_1_whole", &frame, 1.0, &[], Similarity { scale: 1.0, tx: 0.0, ty: 0.0 })
-                .unwrap()
-                .is_none()
+            e.rival_by_flow(
+                "blue-gate_1_whole",
+                &frame,
+                1.0,
+                &[],
+                Similarity {
+                    scale: 1.0,
+                    tx: 0.0,
+                    ty: 0.0
+                }
+            )
+            .unwrap()
+            .is_none()
         );
     }
 
@@ -1657,9 +2188,18 @@ mod tests {
         // 已锁定图层当前的变换重新开始，而不是从上一张地图留下的那个开始。
         let mut e = layered_engine();
         let own = e.acquire("dam_0_whole").expect("the reference loads");
-        let transform = Similarity { scale: 0.6, tx: 40.0, ty: 30.0 };
-        let frame = frame_of(&own.candidate.gray, transform, opencv::core::Size::new(700, 660));
-        e.rival_by_flow("dam_0_whole", &frame, 1.0, &[], transform).unwrap();
+        let transform = Similarity {
+            scale: 0.6,
+            tx: 40.0,
+            ty: 30.0,
+        };
+        let frame = frame_of(
+            &own.candidate.gray,
+            transform,
+            opencv::core::Size::new(700, 660),
+        );
+        e.rival_by_flow("dam_0_whole", &frame, 1.0, &[], transform)
+            .unwrap();
         assert!(e.rival_transform.is_some());
         e.forget_rival();
         assert!(e.rival_transform.is_none(), "the fit is gone");
@@ -1668,19 +2208,47 @@ mod tests {
     #[test]
     fn a_layer_check_with_too_few_masked_blocks_keeps_the_locked_layer() {
         // 我方参考图纹理块太少：相关系数是缺失数据（0），而不是对另一图层有利的判决。
-        let own_few = track::Appearance { reference_correlation: 0.0, reference_blocks: 12, ..Default::default() };
-        let rival = track::Appearance { reference_correlation: 0.4, reference_blocks: 300, ..Default::default() };
+        let own_few = track::Appearance {
+            reference_correlation: 0.0,
+            reference_blocks: 12,
+            ..Default::default()
+        };
+        let rival = track::Appearance {
+            reference_correlation: 0.4,
+            reference_blocks: 300,
+            ..Default::default()
+        };
         assert!(layer_wins(Some(own_few), Some(&rival)));
         // 反过来也一样：没有度量的对手不能获胜。
-        let own = track::Appearance { reference_correlation: 0.5, reference_blocks: 300, ..Default::default() };
-        let rival_few = track::Appearance { reference_correlation: 0.0, reference_blocks: 10, ..Default::default() };
+        let own = track::Appearance {
+            reference_correlation: 0.5,
+            reference_blocks: 300,
+            ..Default::default()
+        };
+        let rival_few = track::Appearance {
+            reference_correlation: 0.0,
+            reference_blocks: 10,
+            ..Default::default()
+        };
         assert!(layer_wins(Some(own), Some(&rival_few)));
         // 两方都有度量时，仍然是高的那方获胜。
-        let rival_hi = track::Appearance { reference_correlation: 0.9, reference_blocks: 300, ..Default::default() };
+        let rival_hi = track::Appearance {
+            reference_correlation: 0.9,
+            reference_blocks: 300,
+            ..Default::default()
+        };
         assert!(!layer_wins(Some(own), Some(&rival_hi)));
         // 在余量之内，已锁定的图层保持不变：移动的帧上 0.153 对 0.240 并不是图层切换。
-        let own_noisy = track::Appearance { reference_correlation: 0.153, reference_blocks: 41, ..Default::default() };
-        let rival_noisy = track::Appearance { reference_correlation: 0.240, reference_blocks: 1310, ..Default::default() };
+        let own_noisy = track::Appearance {
+            reference_correlation: 0.153,
+            reference_blocks: 41,
+            ..Default::default()
+        };
+        let rival_noisy = track::Appearance {
+            reference_correlation: 0.240,
+            reference_blocks: 1310,
+            ..Default::default()
+        };
         assert!(layer_wins(Some(own_noisy), Some(&rival_noisy)));
     }
 }

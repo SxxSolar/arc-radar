@@ -267,14 +267,32 @@ impl State {
             eprint!("{}", self.line);
             return;
         }
-        match self.file.as_mut().map(|file| file.write_all(self.line.as_bytes())) {
-            Some(Ok(())) => self.written += self.line.len() as u64,
-            _ => {
+        let wrote = match self.file.as_mut() {
+            Some(file) => file.write_all(self.line.as_bytes()).and_then(|_| file.flush()),
+            None => Err(std::io::Error::other("log file not open")),
+        };
+        match wrote {
+            Ok(()) => self.written += self.line.len() as u64,
+            Err(_) => {
                 self.file = None;
                 self.path = None;
                 eprint!("{}", self.line);
             }
         }
+    }
+
+    /// 写一条不受当前级别过滤限制的记录并立即落盘：启动横幅在任何日志级别下都要写，
+    /// 否则日志文件从创建起就是 0 字节。
+    fn emit_unfiltered(&mut self, level: Level, args: fmt::Arguments<'_>) {
+        let ms = now_ms();
+        self.line.clear();
+        push_timestamp(&mut self.line, ms);
+        self.line.push(' ');
+        self.line.push_str(level.tag());
+        self.line.push(' ');
+        let _ = write!(OneLine(&mut self.line), "{args}");
+        self.line.push('\n');
+        self.emit(ms);
     }
 }
 
@@ -330,6 +348,17 @@ pub fn init(dir: &Path, level: Level) {
     state.path = None;
     let _ = fs::create_dir_all(dir);
     state.open(civil_from_days(now_ms().div_euclid(DAY_MS)));
+    let data_dir = std::env::var("ARCRADAR_DATA_DIR").unwrap_or_else(|_| "default".to_string());
+    state.emit_unfiltered(
+        Level::Info,
+        format_args!(
+            "日志启动 version={} pid={} 日志目录={} 数据目录={}",
+            env!("CARGO_PKG_VERSION"),
+            std::process::id(),
+            dir.display(),
+            data_dir
+        ),
+    );
 }
 
 /// 写一条记录。低于当前级别的记录在格式化任何东西之前就被丢弃。
@@ -409,5 +438,50 @@ mod tests {
         let mut out = String::new();
         write!(OneLine(&mut out), "a{}b\r\nc", 1).unwrap();
         assert_eq!(out, "a1b c");
+    }
+
+    #[test]
+    fn init_writes_startup_and_flushes_each_record_without_drop() {
+        let base = std::env::temp_dir().join(format!(
+            "arcradar-log-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let dir1 = base.join("a");
+        let dir2 = base.join("b");
+        // 单个测试串行做完两次 init，避免与其它使用全局 STATE 的测试并发交错。
+        init(&dir1, Level::Warn);
+        let path1 = current_path().expect("active log path");
+        let len_after_init = fs::metadata(&path1).map(|m| m.len()).unwrap_or(0);
+        assert!(len_after_init > 0, "startup line must hit disk immediately");
+
+        // level=Warn 下 Info 被过滤，Warn 立即落盘且不 drop State。
+        log(Level::Info, format_args!("should be filtered out"));
+        log(Level::Warn, format_args!("warn persisted before drop {}", 7));
+        let text1 = fs::read_to_string(&path1).expect("read active log");
+        assert!(text1.contains("日志启动"), "{text1}");
+        assert!(text1.contains("warn persisted before drop 7"), "{text1}");
+        assert!(!text1.contains("should be filtered out"), "{text1}");
+
+        // 再次 init 同一目录（模拟另一个实例或重启打开同一文件）：不清空已有内容。
+        init(&dir1, Level::Info);
+        log(Level::Info, format_args!("second open info record"));
+        let text1_again = fs::read_to_string(&path1).expect("read reopened log");
+        assert!(text1_again.contains("warn persisted before drop 7"), "{text1_again}");
+        assert!(text1_again.contains("second open info record"), "{text1_again}");
+
+        // 切换目录不影响落盘；Info 记录在不 drop State 的情况下立即写进新文件。
+        init(&dir2, Level::Info);
+        let path2 = current_path().expect("active log path 2");
+        assert!(path2.starts_with(&dir2));
+        log(Level::Info, format_args!("info persisted immediately in dir2"));
+        log(Level::Debug, format_args!("filtered debug"));
+        let text2_live = fs::read_to_string(&path2).expect("read new active log without drop");
+        assert!(text2_live.contains("info persisted immediately in dir2"), "{text2_live}");
+        let text2 = fs::read_to_string(&path2).unwrap();
+        assert!(text2.contains("日志启动"));
+        assert!(!text2.contains("filtered debug"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

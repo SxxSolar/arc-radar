@@ -772,13 +772,21 @@ pub fn refine_window(frame: &Mat, origin: (i32, i32), lay: &Layout, coarse: Rect
         // 台阶位于边距的最后一行与面板的第一行之间。
         Some(y) => win.y0 = y + 1,
         None if win.y0 > bounds.y0 => {
-            let mut i = c0;
-            while i + run <= c1 {
-                if grad[i..i + run].iter().all(|g| *g >= TEX_GRAD) {
-                    win.y0 = y0 + i as i32;
-                    break;
+            if win.y0 < top_prior {
+                // 粗窗口上边缘落在面板先验上边缘之上（把顶部工具栏边距一起框了进来）时，
+                // 若边框线受工具栏台阶干扰未被识别，不能退化成找「第一批建筑纹理」——暗色
+                // 地表会把上边缘推到面板内部两三百像素处，切掉地图上方的点位。固定面板
+                // 上边框仍应取先验值（HUD 顶栏在其上方，已被排除在窗口外）。
+                win.y0 = top_prior.min(bounds.y1 - run as i32);
+            } else {
+                let mut i = c0;
+                while i + run <= c1 {
+                    if grad[i..i + run].iter().all(|g| *g >= TEX_GRAD) {
+                        win.y0 = y0 + i as i32;
+                        break;
+                    }
+                    i += 1;
                 }
-                i += 1;
             }
         }
         None => {}

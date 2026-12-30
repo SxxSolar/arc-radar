@@ -39,11 +39,9 @@ const COUNT_PAD: f64 = 1.5;
 const COUNT_TEXT: f64 = 7.5;
 /// 数量圆点位于徽标尺寸的什么比例处：它的右下边缘。
 const COUNT_AT: f32 = 0.40;
-const EVENT_LINE: f64 = 20.0;
 const TEXT_SIZE: f64 = 12.0;
 const TIP_LINE: f64 = 16.0;
 const TIP_PAD: f64 = 6.0;
-const MAX_EVENT_LINES: usize = 3;
 /// 点位在各个方向上超出中心的距离，单位为参考像素，按默认尺寸：最大徽标（含它的环）上的
 /// 数量圆点（0.40 × 18 + 15.4 / 2 = 14.9），向上取整。
 ///
@@ -71,11 +69,7 @@ pub struct SceneInput<'a> {
     /// `Schedule::active_bits(map, now_ms)` 的结果。
     pub active_bits: &'a [u8],
     pub config: &'a Config,
-    pub schedule: Option<&'a Schedule>,
-    /// 判定排期所用的时钟，单位为毫秒。
-    pub now_ms: i64,
     pub show_markers: bool,
-    pub show_panel: bool,
     /// 鼠标位于目标输出上方时的位置，单位为显示器像素。
     pub mouse: Option<(f32, f32)>,
 }
@@ -197,93 +191,6 @@ fn panel_of(b: &Box, alpha: f32, scale: f32) -> Panel {
         color: PANEL_BG,
         alpha,
     }
-}
-
-/// 事件面板：按官方排期显示这张地图上正在进行什么、接下来开始什么。
-fn event_panel(input: &SceneInput<'_>) -> Option<(Box, Vec<Text>)> {
-    let schedule = input.schedule?;
-    let scale = input.lay.scale;
-    let window = input.panels.window;
-
-    let mut lines: Vec<String> = vec!["事件（按排期）".to_string()];
-    for e in schedule.active(input.map, input.now_ms) {
-        if lines.len() > MAX_EVENT_LINES {
-            break;
-        }
-        lines.push(if e.manual {
-            format!("{} · 手动", e.cn_name)
-        } else {
-            format!("{} · 进行中 · 剩 {}", e.cn_name, hms(e.end_ms - input.now_ms))
-        });
-    }
-    for e in schedule.upcoming(input.map, input.now_ms) {
-        if lines.len() > MAX_EVENT_LINES {
-            break;
-        }
-        lines.push(format!("{} · {} 后开始", e.cn_name, hms(e.start_ms - input.now_ms)));
-    }
-    // 排期在这张地图上什么都没列出，那就没有可说的，所以不给面板。投票期或数据源不可达则不同：
-    // 面板会说明为什么没有事件。
-    if lines.len() == 1 && schedule.state() == Source::Schedule {
-        return None;
-    }
-    if lines.len() == 1 {
-        lines.push(schedule.message().to_string());
-    }
-
-    let line = EVENT_LINE * scale;
-    let size = (TEXT_SIZE * scale) as f32;
-    let pad = 6.0 * scale as f32;
-    let (x0, x1, y0) = match input.panels.legend {
-        // 放在图例自己的那一列的最下方：地图顶部是玩家看自己位置的地方，面板放在那里还会遮住
-        // 下面的点位。这一列从面板检测器读取的那条带子（图标列及其留白）右侧开始，所以面板不会
-        // 改变下一帧图例测量看到的内容。
-        Some(legend) => {
-            let x0 = input.lay.x(panels::ICON_X1) + 4.0;
-            let x1 = window.x1 as f64 - 8.0;
-            let y1 = window.y1 as f64 - 6.0 * scale;
-            // 不能压到图例自己的行上：够到面板位置时少显示几行，连标题加一行都放不下时干脆不显示。
-            let room = ((y1 - legend.bottom as f64 - 12.0 * scale) / line).floor().max(0.0) as usize;
-            if room < 2 {
-                return None;
-            }
-            lines.truncate(room);
-            (x0, x1, y1 - lines.len() as f64 * line)
-        }
-        // 没有图例可依附：放在本该有图例的位置左侧、地图顶部。
-        None => {
-            let centre = (window.x0 + window.x1) as f64 / 2.0;
-            let x1 = (centre + 200.0 * scale).min(gate::crop_rect(input.lay).x0 as f64 - 8.0);
-            ((x1 - 400.0 * scale).max(0.0), x1, window.y0 as f64 + 6.0 * scale)
-        }
-    };
-    if x1 - x0 < 120.0 * scale {
-        return None;
-    }
-    let (x0, x1) = (x0 as f32, x1 as f32);
-    let y1 = y0 + lines.len() as f64 * line;
-    let max = x1 - x0 - 2.0 * pad;
-    let texts = lines
-        .iter()
-        .enumerate()
-        .map(|(i, text)| Text {
-            x: x0 + pad,
-            y: (y0 + i as f64 * line) as f32 + 2.0 * scale as f32,
-            size,
-            color: WHITE,
-            bold: i == 0,
-            text: fit(text, size, max),
-        })
-        .collect();
-    Some((
-        Box {
-            x0,
-            y0: y0 as f32,
-            x1,
-            y1: y1 as f32,
-        },
-        texts,
-    ))
 }
 
 /// 用文字描述一行的事件条件：由地图自己的事件位表给各位命名，名字用事件显示名
@@ -414,16 +321,9 @@ pub fn build(input: &SceneInput<'_>) -> SceneOutput {
     let bar_reach = reach as f64;
 
     // 先放面板：面板下方不绘制点位。
-    let mut boxes: Vec<Box> = Vec::new();
-    let mut texts: Vec<Text> = Vec::new();
-    let mut panel_rects: Vec<Rect> = Vec::new();
-    if input.show_panel {
-        if let Some((b, lines)) = event_panel(input) {
-            panel_rects.push(b.rect());
-            boxes.push(b);
-            texts.extend(lines);
-        }
-    }
+    // 旧的地图内嵌事件文本框已移除：事件与排期统一由独立的 F8 悬浮窗展示。
+    let boxes: Vec<Box> = Vec::new();
+    let panel_rects: Vec<Rect> = Vec::new();
 
     // 点位：筛选、投影一次，每个屏幕格子一个。
     let mut cells: Vec<markers::Cell> = Vec::new();
@@ -454,8 +354,7 @@ pub fn build(input: &SceneInput<'_>) -> SceneOutput {
                 mode[i as usize] = own;
             }
             // 点位是以其中心为圆心的徽标，带它的环和数量圆点。仅仅中心不在面板内还不够：徽标会
-            // 盖住面板边缘。它的任何部分都不得伸到游戏的图例或任务面板上，也不得伸到叠加层自己的
-            // 事件面板上。
+            // 盖住面板边缘。它的任何部分都不得伸到游戏的图例或任务面板上。
             let footprint = |x: f32, y: f32| {
                 Rect::new(
                     (x - reach as f32).floor() as i32,
@@ -581,16 +480,13 @@ pub fn build(input: &SceneInput<'_>) -> SceneOutput {
     }
 
     out.scene = Scene {
-        panels: boxes.iter().map(|b| panel_of(b, 0.90, scale as f32)).collect(),
+        panels: Vec::new(),
         // 范围圈不再画：没有一个来源能说「这就是刷新范围」，理由写在
         // `arcradar_core::zones` 的模块文档里。刷新区域仍然把它的候选位置归并成中心一个标记，
         // 候选位置数写在提示框里。
         strokes: Vec::new(),
         sprites,
-        texts: {
-            counts.extend(texts);
-            counts
-        },
+        texts: counts,
         over_panels,
         over_texts,
     };
@@ -740,40 +636,37 @@ pub fn category_counts(kinds: &KindTable, enabled: &[bool]) -> [(usize, usize); 
     out
 }
 
-/// 当前地图模式及其自带内容，供工具栏使用：模式名称、旁边的标签，以及该标签是否宣告模式自带
-/// 的点位（用琥珀色绘制）。
+/// 工具栏主标题与状态文案：`(主标题, 状态文案, 状态是否高亮为琥珀色)`。
 ///
-/// 模式就是排期中这张地图上正在进行的事件；`own` 是这些进行中的事件本身放到地图上的行数。
-/// 排期不可达时如实说明。
-#[cfg(test)]
-pub fn mode_tag(map: &str, schedule: Option<&Schedule>, now_ms: i64, own: usize) -> (String, String, bool) {
-    mode_tag_named(None, map, schedule, now_ms, own)
-}
-
-/// 带图例事件行上读到的名称（`seen`）的 [`mode_tag`]：那才是本次对局实际发生的事件，而排期
-/// 是轮换列表，可能列出的是另一个（2026-12-13）。有了名称之后，排期状态不再决定标签——模式
-/// 已经从画面得知；仍然需要测量的只是它自带了多少点位。
+/// - 主标题固定为当前地图的中文名 `map_zh`（空时回退「离线地图」），不再被活动名顶替。
+/// - 状态文案：本局图例 OCR 读到 `seen` 时显示「本局：{活动名}」；否则排期在该地图有进行中
+///   活动时显示「进行中：{最多 2 个活动名}」；都没有时显示「常规点位」。不再显示「专属点位 N 个」。
 pub fn mode_tag_named(
-    seen: Option<&str>,
+    map_zh: &str,
     map: &str,
+    seen: Option<&str>,
     schedule: Option<&Schedule>,
     now_ms: i64,
-    own: usize,
 ) -> (String, String, bool) {
+    let title = if map_zh.trim().is_empty() { "离线地图" } else { map_zh };
+    if let Some(seen_cn) = seen.map(str::trim).filter(|s| !s.is_empty()) {
+        return (title.to_string(), format!("本局：{seen_cn}"), true);
+    }
     let live = schedule.map(|s| s.active(map, now_ms)).unwrap_or_default();
-    let name = seen
-        .map(str::to_string)
-        .or_else(|| live.first().map(|e| e.cn_name.clone()))
-        .unwrap_or_else(|| "常驻".to_string());
-    // 排期不可达时如实说明，不论配置的事件额外加了什么。
-    if seen.is_none() && schedule.is_none_or(|s| s.state() == Source::Unavailable) {
-        return (name, "排期不可用".to_string(), false);
+    if !live.is_empty() {
+        let mut names: Vec<&str> = live.iter().take(2).map(|e| e.cn_name.as_str()).collect();
+        let more = live.len() > names.len();
+        let joined = if more {
+            format!("{} 等", names.drain(..).collect::<Vec<_>>().join("、"))
+        } else {
+            names.join("、")
+        };
+        return (title.to_string(), format!("进行中：{joined}"), true);
     }
-    if own > 0 {
-        (name, format!("专属点位 {own} 个"), true)
-    } else {
-        (name, "无专属点位".to_string(), false)
+    if schedule.is_none_or(|s| s.state() == Source::Unavailable) {
+        return (title.to_string(), "排期不可用".to_string(), false);
     }
+    (title.to_string(), "常规点位".to_string(), false)
 }
 
 /// 工具栏显示的全部内容。
@@ -1074,8 +967,8 @@ pub fn toolbar(input: &ToolbarInput<'_>) -> Toolbar {
         });
         x += text_width(status, mode_size) + BAR_GAP * s;
     } else {
-        // 标签只有三种固定文案，保留完整宽度；会被截断的是可能很长的事件名。
-        let status_w = text_width(input.status, status_size).min((free - mode_gap).max(0.0));
+        // 状态文案（活动摘要）最多占 220 参考像素宽，给左侧地图名主标题留足空间。
+        let status_w = text_width(input.status, status_size).min(220.0 * s).min((free - mode_gap).max(0.0));
         let mode_w = (free - mode_gap - status_w).max(0.0);
         let mode = fit(input.mode, mode_size, mode_w);
         let status = fit(input.status, status_size, status_w);
@@ -1801,10 +1694,7 @@ mod tests {
                 explicit: &self.explicit,
                 active_bits: &[],
                 config: &self.config,
-                schedule: None,
-                now_ms: 0,
                 show_markers: true,
-                show_panel: false,
                 mouse: None,
             }
         }
@@ -1930,53 +1820,20 @@ mod tests {
     }
 
     #[test]
-    fn the_event_panel_shows_the_state_or_the_events() {
+    fn map_scene_never_draws_the_legacy_event_text_panel() {
         let f = fixture();
-        let mut input = f.input();
-        input.show_panel = true;
-        let unavailable = Schedule::unavailable(0.0);
-        input.schedule = Some(&unavailable);
-        let lines = lines_of(&input);
-        assert!(has(&lines, "事件（按排期）"));
-        assert!(has(&lines, "事件排期不可用，暂只显示常驻点位"));
-
-        let body = r#"{"code":0,"data":{"serverTime":1000,"voteCounting":false,
-            "ongoing":[{"mapId":"TheDam","eventName":"夜间奇袭","eventNameEn":"Night Raid","startTime":900,"endTime":2000}],
-            "upcoming":[{"mapId":"TheDam","eventName":"寒潮","eventNameEn":"Cold Snap","startTime":5000,"endTime":9000}]}}"#;
-        let schedule = Schedule::parse(body, 0.0).expect("schedule parses");
-        input.schedule = Some(&schedule);
-        input.now_ms = 1000;
-        let lines = lines_of(&input);
-        assert!(has(&lines, "夜间奇袭 · 进行中 · 剩 0:00:01"));
-        assert!(has(&lines, "寒潮 · 0:00:04 后开始"));
-
-        let manual = schedule.clone().with_manual(&["Night Raid".to_string()]);
-        input.schedule = Some(&manual);
-        let lines = lines_of(&input);
-        assert!(has(&lines, "Night Raid · 手动"));
-
-        // 排期有应答但这张地图上什么都没列出：没有可说的，不给面板。
-        let other_map = r#"{"code":0,"data":{"serverTime":1000,"voteCounting":false,
-            "ongoing":[{"mapId":"TheBlueGate","eventName":"夜间奇袭","eventNameEn":"Night Raid","startTime":900,"endTime":2000}],
-            "upcoming":[]}}"#;
-        let other = Schedule::parse(other_map, 0.0).expect("schedule parses");
-        input.schedule = Some(&other);
-        let out = build(&input);
-        assert!(out.scene.panels.is_empty(), "{:?}", out.scene.panels);
-        assert!(!has(&lines_of(&input), "事件（按排期）"));
-
-        // 投票期是一份没有事件的排期：面板会说明为什么没有事件。
-        let voting = r#"{"code":0,"data":{"serverTime":1000,"voteCounting":true,"ongoing":[],"upcoming":[]}}"#;
-        let voting = Schedule::parse(voting, 0.0).expect("schedule parses");
-        input.schedule = Some(&voting);
-        assert!(has(&lines_of(&input), "排期投票中，暂只显示常驻点位"));
+        let input = f.input();
+        for _ in 0..3 {
+            let out = build(&input);
+            assert!(out.scene.panels.is_empty(), "map Scene must not draw standalone event boxes: {:?}", out.scene.panels);
+            assert!(!out.scene.texts.iter().any(|t| t.text.starts_with("事件（") || t.text.contains("剩 0:")), "{:?}", out.scene.texts);
+        }
     }
 
     #[test]
     fn the_tooltip_stays_inside_the_map_window() {
         let f = fixture();
         let mut input = f.input();
-        input.show_panel = false;
         let window = f.panels.window;
         // 行 l 在 (1100, 180)：刚好在地图上边缘下方，提示框会从上边缘外开始；行 n 在
         // (1240, 200)，对应从判定器裁剪区边缘开始的提示框；以及 (1000, 400) 的出口，提示框
@@ -1995,18 +1852,15 @@ mod tests {
     fn no_panel_covers_what_the_gate_and_the_legend_read() {
         let f = fixture();
         let mut input = f.input();
-        input.show_panel = true;
-        let unavailable = Schedule::unavailable(0.0);
-        input.schedule = Some(&unavailable);
         input.mouse = Some((1500.0, 900.0));
         let out = build(&input);
-        assert_eq!(out.scene.panels.len(), 1);
-        // 标题带与图标列。
+        assert_eq!(out.scene.panels.len(), 0, "no standalone panel on map scene");
+        // 提示框也不压标题带与图标列。
         let read = [
             f.lay.rect(gate::TITLE_RECT),
             f.lay.rect([gate::ICON_X0, gate::ICON_Y0, gate::ICON_X1, gate::ICON_Y1]),
         ];
-        for p in &out.scene.panels {
+        for p in &out.scene.over_panels {
             let r = Rect::new(p.x0 as i32, p.y0 as i32, p.x1 as i32, p.y1 as i32);
             for w in &read {
                 assert!(r.intersect(w).is_empty(), "{r:?} overlaps {w:?}");
@@ -2097,9 +1951,6 @@ mod tests {
     fn the_same_input_gives_the_same_scene() {
         let f = fixture();
         let mut input = f.input();
-        input.show_panel = true;
-        let unavailable = Schedule::unavailable(0.0);
-        input.schedule = Some(&unavailable);
         input.mouse = Some((1004.0, 498.0));
         assert_eq!(build(&input).scene, build(&input).scene);
     }
@@ -2163,40 +2014,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_event_panel_sits_at_the_legend_s_foot_and_nothing_is_drawn_onto_it() {
-        let f = fixture();
-        let mut input = f.input();
-        let unavailable = Schedule::unavailable(0.0);
-        input.schedule = Some(&unavailable);
-        input.show_panel = true;
-        // 图例那一列底部的两行，位于地图窗口内：不在地图视图上，不在图例自己的行上，并且在
-        // 测量图例的那条带子右侧。
-        let (b, _) = event_panel(&input).expect("the event panel");
-        assert_eq!(b.rect(), Rect::new(2500, 1200, 2940, 1280));
-        let legend = f.panels.legend.expect("the fixture has a legend");
-        assert!(b.y0 >= legend.bottom as f32 && b.x0 > f.lay.x(panels::ICON_X1) as f32, "{:?} vs legend {legend:?}", b.rect());
-        let reach = ref_px(REACH, f.lay.scale) as f32;
-
-        // 绘制出来的东西都没有伸到面板上。
-        let drawn = |i: &SceneInput<'_>| -> Vec<(f32, f32)> { build(i).scene.sprites.iter().map(|s| (s.x, s.y)).collect() };
-        for (x, y) in &drawn(&input) {
-            let r = Rect::new((x - reach) as i32, (y - reach) as i32, (x + reach) as i32, (y + reach) as i32);
-            assert!(r.intersect(&b.rect()).is_empty(), "badge at ({x}, {y}) reaches onto {:?}", b.rect());
-        }
-
-        // 图例的行够到面板位置时，面板保持在这些行的下方；连标题加一行都放不下时不给面板。
-        // 两个独立的夹具：`input` 持有它所读取的那一个的引用。
-        let mut tall = f.panels;
-        tall.legend.as_mut().expect("legend").bottom = 1150;
-        let mut taller = f.panels;
-        taller.legend.as_mut().expect("legend").bottom = 1180;
-        input.panels = &tall;
-        let (kept, _) = event_panel(&input).expect("the event panel below the legend's last row");
-        assert!(kept.y0 >= 1150.0, "{:?}", kept.rect());
-        input.panels = &taller;
-        assert!(event_panel(&input).is_none(), "no room for the title and one line");
-    }
 
     #[test]
     fn a_badge_that_would_reach_under_the_toolbar_is_not_drawn() {
@@ -2238,7 +2055,7 @@ mod tests {
     #[test]
     fn every_control_answers_where_it_is_drawn_and_the_bar_itself_does_not() {
         let f = fixture();
-        let t = toolbar(&bar_input(&f.lay, &f.kinds, &f.enabled, "安保协议", "专属点位 50 个", "默认"));
+        let t = toolbar(&bar_input(&f.lay, &f.kinds, &f.enabled, "蓝门", "进行中：安保协议", "默认"));
         let mut actions = vec![
             ToolbarAction::All,
             ToolbarAction::Default,
@@ -2266,9 +2083,9 @@ mod tests {
         let all = vec![true; f.kinds.len()];
         for enabled in [&f.enabled, &all] {
             for (mode, status, preset) in [
-                ("常驻", "无专属点位", "默认"),
-                ("安保协议", "专属点位 50 个", "全部"),
-                ("一个非常非常长的活动名字", "专属点位 1234 个", "一个很长的预设名字"),
+                ("蓝门", "常规点位", "默认"),
+                ("蓝门", "进行中：安保协议", "全部"),
+                ("一个非常非常长的地图名字示例文本", "进行中：活动一、活动二", "一个很长的预设名字"),
             ] {
                 let t = toolbar(&bar_input(&f.lay, &f.kinds, enabled, mode, status, preset));
                 let right = |text: &Text| text.x + text_width(&text.text, text.size);
@@ -2298,12 +2115,12 @@ mod tests {
     #[test]
     fn the_bar_shows_the_mode_the_counts_and_the_preset() {
         let f = fixture();
-        let t = toolbar(&bar_input(&f.lay, &f.kinds, &f.enabled, "安保协议", "专属点位 50 个", "默认"));
+        let t = toolbar(&bar_input(&f.lay, &f.kinds, &f.enabled, "蓝门", "进行中：安保协议", "默认"));
         let texts: Vec<&str> = t.scene.texts.iter().map(|x| x.text.as_str()).collect();
-        assert_eq!(texts[0], "安保协议");
-        assert_eq!(texts[1], "专属点位 50 个");
+        assert_eq!(texts[0], "蓝门");
+        assert_eq!(texts[1], "进行中：安保协议");
         for want in [
-            "容器", "8/30", "地点", "7/19", "自然物", "0/11", "事件", "0/23", "全部", "默认", "预设",
+            "容器", "9/30", "地点", "7/19", "自然物", "0/11", "事件", "0/23", "全部", "默认", "预设",
             // 两个显示设置控件带着它们当前的值。
             "大小", "1×", "不透明", "100%",
         ] {
@@ -2320,7 +2137,7 @@ mod tests {
         assert!(!outlined, "an empty category is not outlined");
         // 每个类别胶囊都带自己的图标。
         assert_eq!(t.scene.sprites.len(), 4);
-        assert_eq!(t.scene, toolbar(&bar_input(&f.lay, &f.kinds, &f.enabled, "安保协议", "专属点位 50 个", "默认")).scene);
+        assert_eq!(t.scene, toolbar(&bar_input(&f.lay, &f.kinds, &f.enabled, "蓝门", "进行中：安保协议", "默认")).scene);
     }
 
     #[test]
@@ -2392,7 +2209,7 @@ mod tests {
     #[test]
     fn the_counts_are_the_kinds_of_each_category_that_are_on() {
         let kinds = KindTable::builtin();
-        assert_eq!(category_counts(&kinds, &kinds.defaults()), [(8, 30), (7, 19), (0, 11), (0, 23)]);
+        assert_eq!(category_counts(&kinds, &kinds.defaults()), [(9, 30), (7, 19), (0, 11), (0, 23)]);
         assert_eq!(category_counts(&kinds, &vec![true; kinds.len()]), [(30, 30), (19, 19), (11, 11), (23, 23)]);
         // 83 个种类分在四个类别里；范围外的种类不属于任何类别。
         let total: usize = category_counts(&kinds, &kinds.defaults()).iter().map(|(_, n)| n).sum();
@@ -2400,54 +2217,38 @@ mod tests {
     }
 
     #[test]
-    fn the_mode_tag_names_the_live_event_and_what_it_has_of_its_own() {
+    fn toolbar_title_is_map_name_and_status_describes_the_event() {
         let body = r#"{"code":0,"data":{"serverTime":1000,"voteCounting":false,
             "ongoing":[{"mapId":"TheDam","eventName":"夜间奇袭","eventNameEn":"Night Raid","startTime":900,"endTime":2000}],
             "upcoming":[]}}"#;
         let live = Schedule::parse(body, 0.0).expect("schedule parses");
-        assert_eq!(mode_tag("dam", Some(&live), 1000, 50), ("夜间奇袭".to_string(), "专属点位 50 个".to_string(), true));
-        // 正在进行、但没有对应点位的事件。
-        assert_eq!(mode_tag("dam", Some(&live), 1000, 0), ("夜间奇袭".to_string(), "无专属点位".to_string(), false));
-        // 另一张地图：那里没有正在进行的事件，而且该事件已经结束。
-        assert_eq!(mode_tag("blue-gate", Some(&live), 1000, 0), ("常驻".to_string(), "无专属点位".to_string(), false));
-        assert_eq!(mode_tag("dam", Some(&live), 3000, 0).0, "常驻");
-        // 排期不可达：如实说明，不论是否配置了事件。
-        let down = Schedule::unavailable(0.0);
-        assert_eq!(mode_tag("dam", Some(&down), 1000, 0), ("常驻".to_string(), "排期不可用".to_string(), false));
-        assert_eq!(mode_tag("dam", None, 1000, 0), ("常驻".to_string(), "排期不可用".to_string(), false));
         assert_eq!(
-            mode_tag("dam", Some(&down.clone().with_manual(&["Night Raid".to_string()])), 1000, 3),
-            ("Night Raid".to_string(), "排期不可用".to_string(), false)
-        );
-        // 投票期是一份没有事件的排期，不是失败。
-        let voting = r#"{"code":0,"data":{"serverTime":1000,"voteCounting":true,"ongoing":[],"upcoming":[]}}"#;
-        let voting = Schedule::parse(voting, 0.0).expect("schedule parses");
-        assert_eq!(mode_tag("dam", Some(&voting), 1000, 0), ("常驻".to_string(), "无专属点位".to_string(), false));
-    }
-
-    #[test]
-    fn a_name_read_off_the_legend_wins_over_the_schedule() {
-        let body = r#"{"code":0,"data":{"serverTime":1000,"voteCounting":false,
-            "ongoing":[{"mapId":"TheDam","eventName":"夜间奇袭","eventNameEn":"Night Raid","startTime":900,"endTime":2000}],
-            "upcoming":[]}}"#;
-        let live = Schedule::parse(body, 0.0).expect("schedule parses");
-        // 图例显示 收获季节，排期显示 夜间奇袭：以画面为准。
-        assert_eq!(
-            mode_tag_named(Some("收获季节"), "dam", Some(&live), 1000, 0),
-            ("收获季节".to_string(), "无专属点位".to_string(), false)
+            mode_tag_named("大坝战场", "dam", None, Some(&live), 1000),
+            ("大坝战场".to_string(), "进行中：夜间奇袭".to_string(), true)
         );
         assert_eq!(
-            mode_tag_named(Some("收获季节"), "dam", Some(&live), 1000, 12),
-            ("收获季节".to_string(), "专属点位 12 个".to_string(), true)
+            mode_tag_named("蓝门", "blue-gate", None, Some(&live), 1000),
+            ("蓝门".to_string(), "常规点位".to_string(), false)
         );
-        // 有了从画面读到的名称，排期状态不再决定标签。
+        assert_eq!(
+            mode_tag_named("大坝战场", "dam", None, Some(&live), 3000),
+            ("大坝战场".to_string(), "常规点位".to_string(), false)
+        );
         let down = Schedule::unavailable(0.0);
         assert_eq!(
-            mode_tag_named(Some("收获季节"), "dam", Some(&down), 1000, 0),
-            ("收获季节".to_string(), "无专属点位".to_string(), false)
+            mode_tag_named("大坝战场", "dam", None, Some(&down), 1000),
+            ("大坝战场".to_string(), "排期不可用".to_string(), false)
         );
-        // 没读到名称：排期照旧行事。
-        assert_eq!(mode_tag_named(None, "dam", Some(&live), 1000, 0).0, "夜间奇袭");
+        assert_eq!(mode_tag_named("大坝战场", "dam", None, None, 1000).1, "排期不可用");
+        assert_eq!(mode_tag_named("", "dam", None, None, 1000).0, "离线地图");
+        // 本局图例读到活动名：主标题仍是地图名，副标题写「本局：…」，绝不出现「专属点位 N 个」。
+        let (title, status, own) = mode_tag_named("蓝门", "blue-gate", Some("寒潮"), Some(&live), 1000);
+        assert_eq!(title, "蓝门");
+        assert_eq!(status, "本局：寒潮");
+        assert!(own);
+        assert!(!status.contains("专属点位"));
+        let (_, status2, _) = mode_tag_named("蓝门", "blue-gate", Some("寒潮"), None, 1000);
+        assert_eq!(status2, "本局：寒潮");
     }
 
     /// 与这两个键出现之前逐位相同的默认场景：读默认配置（两个键都缺）画出来的每一帧，
@@ -2902,7 +2703,7 @@ mod tests {
         assert_eq!(Recognition::Searching.zh(), "正在识别地图…");
         assert_eq!(Recognition::Failed.zh(), "识别失败，可导出诊断");
         // 工具栏显示状态而不是模式：没有模式名，控件照旧在。
-        let mut input = bar_input(&f.lay, &f.kinds, &f.enabled, "常驻", "无专属点位", "默认");
+        let mut input = bar_input(&f.lay, &f.kinds, &f.enabled, "蓝门", "常规点位", "默认");
         input.recognition = Some(Recognition::Searching);
         let t = toolbar(&input);
         let texts: Vec<&str> = t.scene.texts.iter().map(|x| x.text.as_str()).collect();
@@ -2930,7 +2731,7 @@ mod tests {
     #[test]
     fn the_bar_shows_the_display_settings_and_each_control_hits_itself() {
         let f = fixture();
-        let mut input = bar_input(&f.lay, &f.kinds, &f.enabled, "常驻", "无专属点位", "默认");
+        let mut input = bar_input(&f.lay, &f.kinds, &f.enabled, "蓝门", "常规点位", "默认");
         input.icon_scale = 1.25;
         input.badge_alpha = 0.6;
         let t = toolbar(&input);

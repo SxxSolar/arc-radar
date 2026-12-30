@@ -439,7 +439,6 @@ pub fn select(
             continue;
         }
         let mode = mode_specific(row, kind, table, active_bits);
-        out.mode_total += mode as usize;
         if !enabled.get(row.kind as usize).copied().unwrap_or(false)
             && (explicit.get(row.kind as usize).copied().unwrap_or(true) || !mode)
         {
@@ -449,6 +448,9 @@ pub fn select(
             out.rows.push(i as u32);
             out.own.push(mode);
             out.mode_specific += mode as usize;
+            if mode {
+                out.mode_total += 1;
+            }
         }
     }
     out
@@ -976,7 +978,7 @@ mod tests {
         let sel = select(&set, &kinds, 0, &exits, &named, &[9], &mut unknown);
         assert_eq!(sel.rows, [0]);
         assert_eq!(sel.mode_specific, 0);
-        assert_eq!(sel.mode_total, 3);
+        assert_eq!(sel.mode_total, 0);
 
         // 事件结束：只剩撤离点，其中没有模式自有的。
         let sel = select(&set, &kinds, 0, &exits, &untouched, &[], &mut unknown);

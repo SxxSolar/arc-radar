@@ -445,6 +445,7 @@ fn hotkey_specs(config: &Config) -> Vec<HotkeySpec> {
         HotkeySpec::new(HotkeyAction::TogglePanel, &config.hotkeys.toggle_panel),
         HotkeySpec::new(HotkeyAction::CyclePreset, &config.hotkeys.cycle_preset),
         HotkeySpec::new(HotkeyAction::ToggleEventHud, &config.hotkeys.toggle_event_hud),
+        HotkeySpec::new(HotkeyAction::ToggleEventHudLock, &config.hotkeys.toggle_event_hud_lock),
     ]
 }
 
@@ -760,7 +761,7 @@ pub struct App {
     /// 截屏：桌面复制会话，带 GDI 兜底。
     pub capture: Capture,
     pub show_overlay: bool,
-    pub show_panel: bool,
+    pub show_toolbar: bool,
     pub quitting: Arc<AtomicBool>,
     /// 启动以来处理过的帧数。
     pub frames: u64,
@@ -777,6 +778,7 @@ pub struct App {
     dirty: bool,
     /// 引擎对交给它的上一帧得出的结果。
     last_out: Option<Frame>,
+    last_panels: Option<panels::Panels>,
     opened_at: Option<Instant>,
     locked_key: Option<String>,
     /// 引擎跟丢了，正在重新寻找它的参考图。
@@ -1066,7 +1068,7 @@ impl App {
             preset,
             capture,
             show_overlay: !opts.hide_overlay,
-            show_panel: true,
+            show_toolbar: true,
             quitting: Arc::new(AtomicBool::new(false)),
             frames: 0,
             frame: Mat::default(),
@@ -1077,6 +1079,7 @@ impl App {
             force_read: true,
             dirty: true,
             last_out: None,
+            last_panels: None,
             opened_at: None,
             locked_key: None,
             relocking: false,
@@ -1605,6 +1608,7 @@ impl App {
     /// 投影点位并绘制场景。
     fn draw(&mut self, out: &Frame) {
         self.last_draw = Instant::now();
+        self.last_panels = out.panels;
         if !self.show_overlay {
             self.hide_overlays();
             return;
@@ -1670,10 +1674,7 @@ impl App {
             explicit: &explicit,
             active_bits: &active_bits,
             config: &self.config,
-            schedule: schedule.as_deref(),
-            now_ms,
             show_markers: true,
-            show_panel: self.show_panel,
             mouse,
         };
         let result = render::build(&input);
@@ -1702,9 +1703,9 @@ impl App {
             panels.window,
             self.toolbar_layout.as_ref().map(|t| t.rect)
         );
-        // 工具栏显示为本地图模式的内容，留给诊断导出用。从图例事件行读到的名字
-        // 优先于排期里的轮换条目。
-        let tag = render::mode_tag_named(seen_cn.as_deref(), &map, schedule.as_deref(), now_ms, result.mode_total);
+        // 工具栏左侧主标题固定为地图中文名；活动名显示在副标题状态区，不再顶掉地图名。
+        let map_zh = self.pack.manifest.maps.get(&map).map(|d| d.zh.as_str()).unwrap_or("离线地图");
+        let tag = render::mode_tag_named(map_zh, &map, seen_cn.as_deref(), schedule.as_deref(), now_ms);
         self.last_mode = Some(tag.clone());
         self.own = SelfCapture::default();
         if let Some(o) = self.overlay.as_mut() {
@@ -1765,6 +1766,10 @@ impl App {
     /// 所以这个矩形只由输出尺寸决定。
     fn draw_toolbar(&mut self, lay: &Layout, tag: &(String, String, bool), enabled: &[bool], recognition: Option<render::Recognition>) {
         let Some(bar) = self.toolbar.as_mut() else { return };
+        if !self.show_toolbar {
+            bar.hide();
+            return;
+        }
         let (mode, status, own) = tag;
         let built = render::toolbar(&render::ToolbarInput {
             lay,
@@ -1988,7 +1993,21 @@ impl App {
 
         let pos = {
             let r = self.output.rect;
-            let default = ((r.right - layout.width - 48).max(r.left), r.top + 96);
+            let in_map = map.is_some();
+            let screen = (r.left, r.top, r.right, r.bottom);
+            let map_window = if in_map {
+                self.last_panels.map(|p| (p.window.x0 + r.left, p.window.y0 + r.top, p.window.x1 + r.left, p.window.y1 + r.top))
+            } else {
+                None
+            };
+            let legend = if in_map {
+                self.last_panels.and_then(|p| p.legend).map(|l| {
+                    (l.left + r.left, l.top + r.top, l.left + r.left + 240, l.bottom + r.top)
+                })
+            } else {
+                None
+            };
+            let default = event_hud::default_hud_pos(screen, map_window, legend, layout.width, layout.height);
             event_hud::resolve_position(self.config.event_hud.position, layout.width, layout.height, &self.work_areas(), default)
         };
 
@@ -2291,6 +2310,7 @@ impl App {
         self.end_search();
         self.own = SelfCapture::default();
         self.last_out = None;
+        self.last_panels = None;
         self.force_read = true;
         self.hide_overlays();
         // 工具栏上的手动开关随配置保留，不随地图关闭而丢弃。
@@ -2587,7 +2607,7 @@ impl App {
             ShellEvent::Hotkey(HotkeyAction::ToggleEventHud) | ShellEvent::Command(Command::ToggleEventHud) => {
                 self.toggle_event_hud_visible();
             }
-            ShellEvent::Command(Command::ToggleEventHudUnlock) => {
+            ShellEvent::Hotkey(HotkeyAction::ToggleEventHudLock) | ShellEvent::Command(Command::ToggleEventHudUnlock) => {
                 self.toggle_event_hud_unlock();
             }
             ShellEvent::Command(Command::SetEventHudOpacity(pct)) => {
@@ -2604,8 +2624,12 @@ impl App {
                 self.dirty = true;
             }
             ShellEvent::Hotkey(HotkeyAction::TogglePanel) => {
-                self.show_panel = !self.show_panel;
-                self.dirty = true;
+                self.show_toolbar = !self.show_toolbar;
+                if self.show_toolbar {
+                    self.dirty = true;
+                } else if let Some(t) = self.toolbar.as_mut() {
+                    t.hide();
+                }
             }
             ShellEvent::Hotkey(HotkeyAction::CyclePreset) => {
                 let name = self.config.cycle_preset();
@@ -2712,9 +2736,10 @@ impl App {
             }
         }
         s.push_str(&format!(
-            "\n叠加层：{}    事件面板：{}\n",
+            "\n叠加层：{}    工具栏：{}    事件悬浮窗：{}\n",
             if self.show_overlay { "开" } else { "关" },
-            if self.show_panel { "开" } else { "关" }
+            if self.show_toolbar { "开" } else { "关" },
+            if self.hud_state.visible { "开" } else { "关" }
         ));
         // 显示设置在地图上方工具栏的「大小」「不透明」两个控件上调；这里列出当前值。
         s.push_str(&format!(
@@ -2723,11 +2748,12 @@ impl App {
             render::percent(self.config.badge_alpha)
         ));
         s.push_str(&format!(
-            "热键：显示/隐藏 {}，事件面板 {}，预设 {}，事件悬浮窗 {}\n",
+            "热键：点位 {}，工具栏 {}，事件悬浮窗 {}（解锁 {}），预设 {}\n",
             self.config.hotkeys.toggle_overlay,
             self.config.hotkeys.toggle_panel,
-            self.config.hotkeys.cycle_preset,
-            self.config.hotkeys.toggle_event_hud
+            self.config.hotkeys.toggle_event_hud,
+            self.config.hotkeys.toggle_event_hud_lock,
+            self.config.hotkeys.cycle_preset
         ));
         s.push_str(&format!(
             "事件悬浮窗：{} · {} · 不透明度 {:.0}% · 提醒提前 {} 分钟 · 关注 {} 项\n",
@@ -3072,7 +3098,28 @@ pub fn analyze(image: &Path, data: Option<&Path>, dump: Option<&Path>) -> Result
     if let Some(path) = dump {
         let mut canvas = frame.clone();
         let kinds: &KindTable = &pack.kinds;
+        let in_legend_or_task = |x: f64, y: f64| -> bool {
+            if let Some(p) = &out.panels {
+                if let Some(l) = &p.legend {
+                    if x >= l.left as f64 && x <= (l.left + 240) as f64 && y >= l.top as f64 && y <= l.bottom as f64 {
+                        return true;
+                    }
+                }
+                if let Some(t) = &p.task {
+                    if x >= t.x0 as f64 && x <= t.x1 as f64 && y >= t.y0 as f64 && y <= t.y1 as f64 {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let mut drawn = 0usize;
         for (i, (x, y)) in rows.iter().zip(&screen) {
+            let (xf, yf) = (*x as f64, *y as f64);
+            if !window.contains_point(xf, yf) || in_legend_or_task(xf, yf) {
+                continue;
+            }
+            drawn += 1;
             let kind = set.rows[*i as usize].kind;
             let c = kinds.get(kind).map(|k| k.color).unwrap_or([255, 255, 255]);
             let color = opencv::core::Scalar::new(c[2] as f64, c[1] as f64, c[0] as f64, 0.0);
@@ -3086,6 +3133,7 @@ pub fn analyze(image: &Path, data: Option<&Path>, dump: Option<&Path>) -> Result
                 0,
             );
         }
+        println!("  dump 按有效窗口与掩码过滤后实际绘制点数：{drawn}");
         let mut buf = opencv::core::Vector::<u8>::new();
         let params = opencv::core::Vector::<i32>::from_slice(&[opencv::imgcodecs::IMWRITE_JPEG_QUALITY, 90]);
         opencv::imgcodecs::imencode(".jpg", &canvas, &mut buf, &params).map_err(|e| format!("编码失败: {e}"))?;

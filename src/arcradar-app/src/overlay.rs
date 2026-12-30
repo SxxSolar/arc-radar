@@ -1025,6 +1025,132 @@ impl Overlay {
         }
     }
 
+    /// 离屏渲染到像素缓冲（BGRA，直通 alpha 已预乘）：仅离线证据截图使用，不显示窗口、不参与 DWM 合成。
+    pub fn render_to_pixels(&mut self, scene: &Scene, w: i32, h: i32) -> Result<Vec<u8>, String> {
+        use windows::Win32::Graphics::Direct2D::Common::{
+            D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+        };
+        use windows::Win32::Graphics::Direct2D::{D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR};
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct2D::{
+            D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+            D2D1_ROUNDED_RECT,
+        };
+        use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT};
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Foundation::Numerics::Vector2;
+
+        let desc = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC {
+            Width: w.max(1) as u32,
+            Height: h.max(1) as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut texture = None;
+        // 取设备：从 swap chain 的设备创建临时纹理作为 D2D 目标。
+        let device: windows::Win32::Graphics::Direct3D11::ID3D11Device = unsafe {
+            self.swap.GetDevice().map_err(|e| format!("swap GetDevice: {e}"))?
+        };
+        unsafe {
+            device.CreateTexture2D(&desc, None, Some(&mut texture)).map_err(|e| format!("CreateTexture2D: {e}"))?;
+        }
+        let texture = texture.ok_or("no texture")?;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0, dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        let surface: windows::Win32::Graphics::Dxgi::IDXGISurface = texture.cast().map_err(|e| format!("cast IDXGISurface: {e}"))?;
+        let target = unsafe { self.dc.CreateBitmapFromDxgiSurface(&surface, Some(&props)) }.map_err(|e| format!("CreateBitmapFromDxgiSurface: {e}"))?;
+        let prev = unsafe { self.dc.GetTarget() };
+        let (ox, oy) = ((self.rect.left - self.origin.0) as f32, (self.rect.top - self.origin.1) as f32);
+        for s in &scene.sprites {
+            self.badges.get(&self.dc, s)?;
+        }
+        unsafe {
+            self.dc.SetTarget(&target);
+            self.dc.BeginDraw();
+            self.dc.Clear(None);
+            for p in &scene.panels {
+                let rounded = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: p.x0 - ox, top: p.y0 - oy, right: p.x1 - ox, bottom: p.y1 - oy },
+                    radiusX: p.radius, radiusY: p.radius,
+                };
+                let brush = self.brush(brush_color(p.color, p.alpha))?.clone();
+                self.dc.FillRoundedRectangle(&rounded, &brush);
+            }
+            for s in &scene.strokes {
+                let rounded = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: s.x0 - ox, top: s.y0 - oy, right: s.x1 - ox, bottom: s.y1 - oy },
+                    radiusX: s.radius, radiusY: s.radius,
+                };
+                let brush = self.brush(brush_color(s.color, s.alpha))?.clone();
+                self.dc.DrawRoundedRectangle(&rounded, &brush, s.width, None::<&windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle>);
+            }
+            for s in &scene.sprites {
+                let bitmap = self.badges.get(&self.dc, s)?.clone();
+                let half = badge::extent(s) / 2.0;
+                let left = (s.x - ox - half).round();
+                let top = (s.y - oy - half).round();
+                let side = badge::pixel_size(s) as f32;
+                let dst = D2D_RECT_F { left, top, right: left + side, bottom: top + side };
+                self.dc.DrawBitmap(&bitmap, Some(&dst), s.alpha, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+            }
+            for t in &scene.texts {
+                let brush = self.brush(brush_color(t.color, 1.0))?.clone();
+                let layout = self.layout(&t.text, t.size, t.bold)?.clone();
+                self.dc.DrawTextLayout(Vector2 { x: t.x - ox, y: t.y - oy }, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
+            for p in &scene.over_panels {
+                let rounded = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: p.x0 - ox, top: p.y0 - oy, right: p.x1 - ox, bottom: p.y1 - oy },
+                    radiusX: p.radius, radiusY: p.radius,
+                };
+                let brush = self.brush(brush_color(p.color, p.alpha))?.clone();
+                self.dc.FillRoundedRectangle(&rounded, &brush);
+            }
+            for t in &scene.over_texts {
+                let brush = self.brush(brush_color(t.color, 1.0))?.clone();
+                let layout = self.layout(&t.text, t.size, t.bold)?.clone();
+                self.dc.DrawTextLayout(Vector2 { x: t.x - ox, y: t.y - oy }, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
+            self.dc.EndDraw(None, None).map_err(|e| format!("EndDraw: {e}"))?;
+            if let Ok(prev_img) = prev { self.dc.SetTarget(&prev_img); }
+        }
+        // 读回：用 D3D11 staging 纹理拷贝像素。
+        let mut sdesc = desc;
+        sdesc.Usage = windows::Win32::Graphics::Direct3D11::D3D11_USAGE_STAGING;
+        sdesc.BindFlags = 0;
+        sdesc.CPUAccessFlags = windows::Win32::Graphics::Direct3D11::D3D11_CPU_ACCESS_READ.0 as u32;
+        let mut staging = None;
+        unsafe {
+            device.CreateTexture2D(&sdesc, None, Some(&mut staging)).map_err(|e| format!("staging CreateTexture2D: {e}"))?;
+        }
+        let staging = staging.ok_or("no staging")?;
+        let context = unsafe { device.GetImmediateContext() }.map_err(|e| format!("GetImmediateContext: {e}"))?;
+        unsafe {
+            context.CopyResource(&staging, &texture);
+        }
+        let mut mapped = windows::Win32::Graphics::Direct3D11::D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            context.Map(&staging, 0, windows::Win32::Graphics::Direct3D11::D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(|e| format!("Map: {e}"))?;
+            let mut out = vec![0u8; (w * h * 4) as usize];
+            for row in 0..h as usize {
+                let src = (mapped.pData as *const u8).add(row * mapped.RowPitch as usize);
+                std::ptr::copy_nonoverlapping(src, out.as_mut_ptr().add(row * (w as usize) * 4), (w as usize) * 4);
+            }
+            context.Unmap(&staging, 0);
+            Ok(out)
+        }
+    }
+
     /// 地图已打开：回到屏幕上。`set_offscreen` 会把窗口置顶；每秒一次的 `retop` 让它保持置顶。
     pub fn show(&mut self) {
         if self.offscreen {
