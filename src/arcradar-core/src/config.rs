@@ -229,6 +229,8 @@ pub struct Hotkeys {
     pub cycle_preset: String,
     #[serde(default = "toggle_event_hud")]
     pub toggle_event_hud: String,
+    #[serde(default = "toggle_event_hud_lock")]
+    pub toggle_event_hud_lock: String,
 }
 
 fn toggle_overlay() -> String {
@@ -237,6 +239,10 @@ fn toggle_overlay() -> String {
 
 fn toggle_event_hud() -> String {
     "F8".to_string()
+}
+
+fn toggle_event_hud_lock() -> String {
+    "F7".to_string()
 }
 
 fn toggle_panel() -> String {
@@ -254,6 +260,7 @@ impl Default for Hotkeys {
             toggle_panel: toggle_panel(),
             cycle_preset: cycle_preset(),
             toggle_event_hud: toggle_event_hud(),
+            toggle_event_hud_lock: toggle_event_hud_lock(),
         }
     }
 }
@@ -734,6 +741,7 @@ mod tests {
         std::fs::write(&path, r#"{"monitor": 2, "hotkeys": {"toggle_panel": "F6"}}"#).unwrap();
         let c = Config::load(&path).unwrap();
         assert_eq!(c.hotkeys.toggle_event_hud, "F8");
+        assert_eq!(c.hotkeys.toggle_event_hud_lock, "F7");
         assert_eq!(c.event_hud, EventHudConfig::default());
         assert_eq!(c.event_hud.position, None);
         assert!((c.event_hud.opacity - 0.85).abs() < 1e-9);
@@ -742,8 +750,25 @@ mod tests {
 
         // hotkeys 子对象部分存在时，serde(default) 也补齐 toggle_event_hud。
         std::fs::write(&path, r#"{"hotkeys":{"toggle_overlay":"F9"}}"#).unwrap();
-        assert_eq!(Config::load(&path).unwrap().hotkeys.toggle_event_hud, "F8");
+        let partial = Config::load(&path).unwrap();
+        assert_eq!(partial.hotkeys.toggle_event_hud, "F8");
+        assert_eq!(partial.hotkeys.toggle_event_hud_lock, "F7");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_hotkeys_bind_f7_to_hud_lock_without_conflicts() {
+        let hk = Hotkeys::default();
+        assert_eq!(hk.toggle_event_hud_lock, "F7");
+        let combos = [
+            &hk.toggle_event_hud_lock,
+            &hk.toggle_event_hud,
+            &hk.toggle_overlay,
+            &hk.toggle_panel,
+            &hk.cycle_preset,
+        ];
+        let unique: std::collections::HashSet<&&String> = combos.iter().collect();
+        assert_eq!(unique.len(), combos.len(), "默认热键不得互相冲突: {hk:?}");
     }
 
     #[test]
@@ -916,7 +941,7 @@ mod tests {
         assert!(on[usize::from(table.id_of("containers", "box").expect("box"))]);
         assert!(!on[usize::from(table.id_of("containers", "security_breach").expect("safe"))]);
         assert!(on[usize::from(table.id_of("locations", "extraction").expect("exit"))]);
-        assert_eq!(on.iter().filter(|v| **v).count(), 15 - 1 + 1);
+        assert_eq!(on.iter().filter(|v| **v).count(), 16 - 1 + 1);
     }
 
     #[test]
@@ -1038,7 +1063,7 @@ mod tests {
         assert!(!on[usize::from(fuel)], "the kind is off for this session");
         assert!(named[usize::from(fuel)], "and named, so the session switch shows");
         assert_eq!(on[usize::from(other)], before, "another kind is untouched");
-        assert_eq!(c.kinds_with(&table, s.switches()).0.iter().filter(|v| **v).count(), 14, "the config still defaults 15 and only one is off here");
+        assert_eq!(c.kinds_with(&table, s.switches()).0.iter().filter(|v| **v).count(), 15, "the config still defaults 16 and only one is off here");
         s.set_kind(&table, fuel, true);
         let (on, _) = c.kinds_with(&table, s.switches());
         assert!(on[usize::from(fuel)]);

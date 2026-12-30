@@ -38,7 +38,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, MoveWindow,
     MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
-    TrackPopupMenuEx, TranslateMessage, BS_PUSHBUTTON, CREATESTRUCTW, GWLP_USERDATA, HICON, HMENU,
+    TrackPopupMenuEx, TranslateMessage, LoadImageW, BS_PUSHBUTTON, CREATESTRUCTW, GWLP_USERDATA,
+    HICON, HMENU, IMAGE_ICON, LR_DEFAULTSIZE,
     HWND_MESSAGE, IDC_ARROW, ICONINFO, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
     MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
     MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SM_CXSMICON, SW_SHOWNORMAL, TPM_RETURNCMD,
@@ -136,6 +137,7 @@ pub enum HotkeyAction {
     TogglePanel,
     CyclePreset,
     ToggleEventHud,
+    ToggleEventHudLock,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -373,6 +375,25 @@ fn class_registered(class: PCWSTR) -> bool {
     unsafe { GetClassInfoExW(Some(module), class, &mut probe).is_ok() }
 }
 
+/// 从 exe 资源（图标 ID `1`）加载大图标或小图标；失败返回 `None`，不抛错。
+unsafe fn load_app_icon(large: bool) -> Option<HICON> {
+    let hinstance = instance().ok()?;
+    let dim = if large { 32 } else { 16 };
+    let ptr = unsafe {
+        LoadImageW(
+            Some(hinstance),
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            dim,
+            dim,
+            LR_DEFAULTSIZE,
+        )
+    }
+    .ok()?;
+    let handle = HICON(ptr.0 as *mut core::ffi::c_void);
+    (!handle.is_invalid()).then_some(handle)
+}
+
 fn register_class(class: PCWSTR, proc: WNDPROC) -> Result<(), String> {
     let module = instance()?;
     // SAFETY: 没有参数；该调用只读取进程自己的资源。
@@ -386,6 +407,9 @@ fn register_class(class: PCWSTR, proc: WNDPROC) -> Result<(), String> {
         // SAFETY: 没有参数；该画刷是系统对象，窗口从不拥有也不释放它。
         hbrBackground: unsafe { GetSysColorBrush(COLOR_WINDOW) },
         lpszClassName: class,
+        // 窗口类图标（提示窗口标题栏/Alt-Tab）：加载 exe 资源里的图标 ID 1。
+        hIcon: unsafe { load_app_icon(true).unwrap_or_default() },
+        hIconSm: unsafe { load_app_icon(false).unwrap_or_default() },
         ..Default::default()
     };
     // SAFETY: 类结构体及其中的每个字符串都比这次调用活得久。
@@ -731,14 +755,62 @@ unsafe extern "system" fn info_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
     }
 }
 
-/// 画在透明 32-bpp ARGB 位图上的圆环，用代码绘制：没有图片文件，也没有资源。
+/// 合成托盘图标像素（RGBA、未预乘、自上而下）：预缩放机器人底图 + 右下角状态小圆点。
+pub(crate) fn tray_icon_rgba(size: usize, rgb: (u32, u32, u32)) -> Vec<u8> {
+    let src: &[u8] = match size {
+        16 => &crate::icon_bitmap::ICON_RGBA_16,
+        _ => &crate::icon_bitmap::ICON_RGBA_32,
+    };
+    let mut out = src.to_vec();
+    let n = size as f32;
+    // 状态点放在右下角（约占边长 38%），带一圈深底细描边保证在浅色底上也清楚。
+    let centre = n - n * 0.235;
+    let outer_r = n * 0.215;
+    let inner_r = (outer_r - (n * 0.075).max(0.75)).max(0.6);
+    let dot_cx = (centre - 0.5).clamp(n * 0.55, n * 0.82);
+    let dot_cy = dot_cx;
+    let (red, green, blue) = rgb;
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 - dot_cx;
+            let dy = y as f32 - dot_cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let ring = (outer_r - dist + 0.5).clamp(0.0, 1.0);
+            let inner_cov = (inner_r - dist + 0.5).clamp(0.0, 1.0);
+            if ring <= 0.0 {
+                continue;
+            }
+            let idx = (y * size + x) * 4;
+            // 先叠深底描边，再叠状态色实心圆
+            let old_a = out[idx + 3] as f32 / 255.0;
+            let dark_cov = ring * 0.9;
+            let mut r = 0x24 as f32;
+            let mut g = 0x1b as f32;
+            let mut b = 0x2e as f32;
+            if inner_cov > 0.0 {
+                r = r * (1.0 - inner_cov) + (red as f32) * inner_cov;
+                g = g * (1.0 - inner_cov) + (green as f32) * inner_cov;
+                b = b * (1.0 - inner_cov) + (blue as f32) * inner_cov;
+            }
+            let out_a = dark_cov + old_a * (1.0 - dark_cov);
+            out[idx] = (r.min(255.0) * dark_cov / out_a.max(1e-4)) as u8;
+            out[idx + 1] = (g.min(255.0) * dark_cov / out_a.max(1e-4)) as u8;
+            out[idx + 2] = (b.min(255.0) * dark_cov / out_a.max(1e-4)) as u8;
+            out[idx + 3] = (out_a * 255.0 + 0.5).min(255.0) as u8;
+        }
+    }
+    out
+}
+
+/// 基于机器人底图生成 32-bpp 预乘 ARGB 托盘图标；创建失败返回 `None`（调用方保留既有兜底）。
 unsafe fn make_icon(size: i32, tint: Tint) -> Option<HICON> {
-    let (red, green, blue) = tint.rgb();
+    let n = size.max(16) as usize;
+    let rgba = tray_icon_rgba(n, tint.rgb());
     let mut info = BITMAPINFO::default();
     info.bmiHeader = BITMAPINFOHEADER {
         biSize: size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: size,
-        biHeight: -size, // 负高度：各行自上而下排列
+        biWidth: n as i32,
+        biHeight: -(n as i32), // 负高度：各行自上而下排列
         biPlanes: 1,
         biBitCount: 32,
         biCompression: BI_RGB.0,
@@ -753,33 +825,21 @@ unsafe fn make_icon(size: i32, tint: Tint) -> Option<HICON> {
             let _ = DeleteObject(HGDIOBJ::from(colour));
             return None;
         }
-        // 1-bpp 掩膜，全零：透明与否只由 alpha 通道决定。
-        let mask_row = (size as usize).div_ceil(32) * 4;
-        let mask_bits = vec![0u8; mask_row * size as usize];
-        let mask = CreateBitmap(size, size, 1, 1, Some(mask_bits.as_ptr().cast()));
+        let mask_row = n.div_ceil(32) * 4;
+        let mask_bits = vec![0u8; mask_row * n];
+        let mask = CreateBitmap(n as i32, n as i32, 1, 1, Some(mask_bits.as_ptr().cast()));
         if mask.is_invalid() {
             let _ = DeleteObject(HGDIOBJ::from(colour));
             return None;
         }
-        let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (size * size) as usize);
-        let centre = (size as f32 - 1.0) / 2.0;
-        let outer = centre - 0.5;
-        let inner = outer - (size as f32 * 0.2).max(1.5);
-        for y in 0..size {
-            for x in 0..size {
-                let dx = x as f32 - centre;
-                let dy = y as f32 - centre;
-                let distance = (dx * dx + dy * dy).sqrt();
-                // 圆环的内缘和外缘各做一像素的抗锯齿。
-                let cover = (outer - distance + 0.5).clamp(0.0, 1.0)
-                    * (distance - inner + 0.5).clamp(0.0, 1.0);
-                let alpha = (cover * 255.0 + 0.5) as u32;
-                // 预乘，ARGB DIB 必须是预乘的。
-                pixels[(y * size + x) as usize] = alpha << 24
-                    | (alpha * red / 255) << 16
-                    | (alpha * green / 255) << 8
-                    | (alpha * blue / 255);
-            }
+        let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, n * n);
+        for (i, p) in pixels.iter_mut().enumerate() {
+            let r = rgba[i * 4] as u32;
+            let g = rgba[i * 4 + 1] as u32;
+            let b = rgba[i * 4 + 2] as u32;
+            let a = rgba[i * 4 + 3] as u32;
+            // 预乘，ARGB DIB 必须是预乘的。
+            *p = (a << 24) | (r * a / 255) << 16 | (g * a / 255) << 8 | (b * a / 255);
         }
         let icon_info = ICONINFO {
             fIcon: BOOL(1),
@@ -1217,6 +1277,21 @@ pub fn parse_combo(combo: &str) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_icons_render_non_transparent_with_distinct_tint_dots() {
+        for size in [16usize, 32] {
+            let idle = tray_icon_rgba(size, Tint::Idle.rgb());
+            let locked = tray_icon_rgba(size, Tint::Locked.rgb());
+            let degraded = tray_icon_rgba(size, Tint::Degraded.rgb());
+            let opaque = idle.chunks_exact(4).filter(|p| p[3] > 200).count();
+            assert!(opaque > size * size / 3, "{size}px tray icon should be visible");
+            assert_ne!(idle, locked, "idle and locked tray icons must differ");
+            assert_ne!(locked, degraded, "locked and degraded tray icons must differ");
+            // 左上角主体区域不应受右下角状态点影响
+            assert_eq!(idle[3 * size * 4 + 3], locked[3 * size * 4 + 3]);
+        }
+    }
     use windows::Win32::UI::Input::KeyboardAndMouse::MOD_WIN;
     use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetMenuState, GetMenuStringW, MF_BYPOSITION};
 
@@ -1295,6 +1370,7 @@ mod tests {
     #[test]
     fn parses_f8_for_event_hud_hotkey() {
         assert_eq!(parse_combo("F8"), Some((0, 0x77)));
+        assert_eq!(parse_combo("F7"), Some((0, 0x76)));
     }
 
     #[test]

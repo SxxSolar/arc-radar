@@ -29,7 +29,7 @@ v1 范围（containers / locations / nature / events 四个类别）的全部种
 | `deforester_husk` | “伐木者”残骸 | 8 | 关 | #a8c9a3 | 暂译 |
 | `rocketeer_husk` | “火箭手”残骸 | 8 | 关 | #ffb07a | 暂译（单位名取自官方物品表） |
 | `wasp_husk` | “黄蜂”残骸 | 8 | 关 | #e8d44d | 暂译（官方物品表里「黄蜂」「马蜂」各有一组，哪个对应 Wasp 未确认） |
-| `locker` | 储物柜 | 9 | 关 | #ced4da | 已有 |
+| `locker` | 储物柜 | 9 | 开 | #ced4da | 已有 |
 | `computer` | 电脑 | 9 | 关 | #74c0fc | 已有 |
 | `car` | 车辆后备箱 | 9 | 关 | #adb5bd | 已有 |
 | `suitcase` | 手提箱 | 9 | 关 | #dee2e6 | 已有 |

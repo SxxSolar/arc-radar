@@ -11,8 +11,8 @@ use arcradar_core::events::{self, Event, Schedule, Source};
 
 use crate::overlay::{Panel, Scene, Stroke, Text};
 
-/// 悬浮窗外框宽度（像素）。
-pub const HUD_WIDTH: i32 = 336;
+/// 悬浮窗外框宽度（像素）：足以完整放下「★ 绝境女王」与右侧 `0:48:33` 倒计时而不截断。
+pub const HUD_WIDTH: i32 = 392;
 /// 紧凑布局上限：进行中最多 5 条、当前地图即将开始最多 2 条、全图下一场最多 2 条。
 pub const MAX_ACTIVE: usize = 5;
 pub const MAX_UPCOMING: usize = 2;
@@ -87,7 +87,8 @@ pub fn is_event_followed(followed: &[String], e: &Event) -> bool {
 }
 
 /// 悬浮窗显隐与锁定状态机（纯逻辑）。
-/// 默认隐藏、默认锁定（锁定 = 点击穿透，即使窗口显示也不接收鼠标）。
+/// 默认显示、默认锁定（锁定 = 点击穿透，即使窗口显示也不接收鼠标）。
+/// 显隐只保存在内存中（不写入 `config.json`），因此升级后每次启动都默认开启，按 F8 或托盘菜单可关闭。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HudState {
     pub visible: bool,
@@ -96,7 +97,7 @@ pub struct HudState {
 
 impl Default for HudState {
     fn default() -> Self {
-        Self { visible: false, unlocked: false }
+        Self { visible: true, unlocked: false }
     }
 }
 
@@ -267,11 +268,60 @@ pub fn resolve_position(
     }
 }
 
-/// 行内可用文字宽度有限：过长文案截断加省略号，避免压到右侧倒计时。
-fn ellipsize(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let taken: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() { format!("{taken}…") } else { taken }
+/// 估算文字像素宽度：CJK 等宽全角字约 `size` 像素，ASCII 半角字约 `0.58 * size` 像素。
+fn est_width(text: &str, size: f32) -> f32 {
+    text.chars()
+        .map(|c| if c.is_ascii() { size * 0.58 } else { size })
+        .sum()
+}
+
+/// 按像素预算截断标签文字（仅左侧标签使用，右侧倒计时绝不截断）。
+fn fit_px(text: &str, size: f32, max_px: f32) -> String {
+    if est_width(text, size) <= max_px {
+        return text.to_string();
+    }
+    let budget = (max_px - size).max(0.0);
+    let mut out = String::new();
+    let mut used = 0.0;
+    for c in text.chars() {
+        let w = if c.is_ascii() { size * 0.58 } else { size };
+        if used + w > budget {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+/// 默认悬浮窗桌面左上角坐标 `(x, y)`（纯函数，单位均为桌面像素）。
+///
+/// - 有原生图例位置时：放在原生图例左侧 16px（`x = legend.left - hud_w - 16`），顶部与图例对齐；
+///   宽度 392 时既不遮挡原生图例文字，也不超出屏幕右边缘。
+/// - 没有原生图例（未进图/未识别）时：放在地图窗口右侧图例预留带（340px）左侧，顶部略靠下。
+/// - 纵向夹在屏幕顶部 `+8` 与底部安全线（`screen.bottom - 100` 或地图底边，取较小者）之内。
+pub fn default_hud_pos(
+    screen: (i32, i32, i32, i32),
+    map_window: Option<(i32, i32, i32, i32)>,
+    legend: Option<(i32, i32, i32, i32)>,
+    hud_w: i32,
+    hud_h: i32,
+) -> (i32, i32) {
+    let min_x = screen.0 + 8;
+    let max_x = (screen.2 - hud_w - 8).max(min_x);
+    let (raw_x, raw_y) = match legend {
+        Some((l_left, l_top, _, _)) => (l_left - hud_w - 16, l_top),
+        None => {
+            let anchor_right = map_window.map(|w| w.2 - 340).unwrap_or(screen.2 - 24);
+            let y0 = map_window.map(|w| w.1 + 80).unwrap_or(screen.1 + 96);
+            (anchor_right - hud_w, y0)
+        }
+    };
+    let map_bottom_safe = map_window.map(|w| w.3 - 8).unwrap_or(i32::MAX);
+    let safe_bottom = (screen.3 - 100).min(map_bottom_safe).max(screen.1 + 8 + hud_h);
+    let max_y = (safe_bottom - hud_h).max(screen.1 + 8);
+    (raw_x.clamp(min_x, max_x), raw_y.clamp(screen.1 + 8, max_y))
 }
 
 /// 构建悬浮窗场景的输入。所有数据都是借用，纯函数输出 [`HudLayout`]。
@@ -365,7 +415,7 @@ pub fn build_layout(input: &HudInput<'_>) -> HudLayout {
         size: 17.0,
         color: COLOR_TEXT,
         bold: true,
-        text: ellipsize(&title, 11),
+        text: fit_px(&title, 17.0, 230.0),
     });
     let status_color = if status == "排期不可用" {
         COLOR_WARN
@@ -374,8 +424,9 @@ pub fn build_layout(input: &HudInput<'_>) -> HudLayout {
     } else {
         COLOR_ACCENT
     };
+    let status_w = est_width(status_label, 12.5);
     texts.push(Text {
-        x: 244.0,
+        x: HUD_WIDTH as f32 - 16.0 - status_w,
         y: y + 3.0,
         size: 12.5,
         color: status_color,
@@ -449,7 +500,7 @@ pub fn build_layout(input: &HudInput<'_>) -> HudLayout {
                 added += 1;
             }
             if added == 0 && !cn.is_empty() {
-                items.push(Item::Note(format!("本局：{}", ellipsize(cn, 14)), COLOR_GREEN));
+                items.push(Item::Note(format!("本局：{cn}"), COLOR_GREEN));
             }
         } else if let Some(map) = input.map {
             let active = s.active(map, input.now_ms);
@@ -578,7 +629,7 @@ pub fn build_layout(input: &HudInput<'_>) -> HudLayout {
                         size: 12.5,
                         color,
                         bold: false,
-                        text: ellipsize(&text, 24),
+                        text: fit_px(&text, 12.5, HUD_WIDTH as f32 - 40.0),
                     });
                     y += 28.0;
                 }
@@ -613,9 +664,13 @@ pub fn build_layout(input: &HudInput<'_>) -> HudLayout {
                     } else {
                         (COLOR_TEXT, COLOR_TEXT)
                     };
-                    let is_rotation = label.contains("·");
-                    let max_label_chars = if is_rotation { 13 } else { 10 };
-                    let display_label = format!("{}{}", if star { "★ " } else { "" }, ellipsize(&label, max_label_chars));
+                    // 右侧倒计时/状态文案始终完整右对齐绘制，绝不截断；左侧标签只在快碰到
+                    // 右列时按剩余像素截断。
+                    let right_px = est_width(&right, 12.5).max(40.0);
+                    let right_x = HUD_WIDTH as f32 - 18.0 - right_px;
+                    let full_label = format!("{}{}", if star { "★ " } else { "" }, label);
+                    let label_budget = (right_x - 16.0 - 12.0).max(40.0);
+                    let display_label = fit_px(&full_label, 13.0, label_budget);
                     texts.push(Text {
                         x: 16.0,
                         y: row_top + 4.0,
@@ -624,15 +679,8 @@ pub fn build_layout(input: &HudInput<'_>) -> HudLayout {
                         bold: star || highlight,
                         text: display_label,
                     });
-                    // 右侧文案宽度按中英文字符分别估算（中文约等于字号宽度，数字/半角约 0.55 倍），
-                    // 右对齐到 HUD_WIDTH - 18，避免中文倒计时被挤出右边界。
-                    let right_px: f32 = right
-                        .chars()
-                        .map(|c| if c.is_ascii() { 7.4 } else { 13.0 })
-                        .sum::<f32>()
-                        .max(40.0);
                     texts.push(Text {
-                        x: HUD_WIDTH as f32 - 18.0 - right_px,
+                        x: right_x,
                         y: row_top + 4.5,
                         size: 12.5,
                         color: rc,
@@ -653,20 +701,28 @@ pub fn build_layout(input: &HudInput<'_>) -> HudLayout {
     }
 
     let footer_y = y + 4.0;
-    let footer = if input.unlocked {
-        "拖动空白处移动 · 点击事件行切换关注"
+    let (footer_main, footer_sub) = if input.unlocked {
+        ("拖动移动位置 · 点击事件行关注", "F7 恢复锁定")
     } else {
-        "F8 显隐 · 托盘「解锁移动位置」后可拖动/关注"
+        ("F7 解锁拖动 · F8 隐藏", "托盘「关注事件」可开启提前提醒")
     };
     texts.push(Text {
         x: 14.0,
         y: footer_y,
-        size: 11.5,
-        color: if input.unlocked { COLOR_ACCENT } else { COLOR_DIM },
+        size: 12.0,
+        color: if input.unlocked { COLOR_ACCENT } else { COLOR_TEXT },
         bold: false,
-        text: footer.to_string(),
+        text: footer_main.to_string(),
     });
-    let height = (footer_y + 26.0).ceil() as i32;
+    texts.push(Text {
+        x: 14.0,
+        y: footer_y + 16.0,
+        size: 11.0,
+        color: COLOR_DIM,
+        bold: false,
+        text: footer_sub.to_string(),
+    });
+    let height = (footer_y + 36.0).ceil() as i32;
 
     // 背景外框最后插入到 panels 首位（先画底、再画卡片）。
     panels.insert(
@@ -1008,11 +1064,53 @@ mod tests {
     }
 
     #[test]
+    fn footer_hints_fit_without_ellipsis_in_locked_and_unlocked_states() {
+        let now = 1_000_000i64;
+        let s = Schedule {
+            server_time_ms: now,
+            vote_counting: false,
+            ongoing: vec![ev("dam", "Harvester", "收割者", now - 60_000, now + 600_000, false)],
+            upcoming: vec![ev("dam", "Night Raid", "夜间奇袭", now + 600_000, now + 1_800_000, false)],
+            fetched: 0.0,
+            reachable: true,
+        };
+        let max_px = HUD_WIDTH as f32 - 28.0;
+        for unlocked in [false, true] {
+            let layout = build_layout(&HudInput {
+                map: Some("dam"),
+                seen_event: None,
+                schedule: Some(&s),
+                now_ms: now,
+                followed: &[],
+                unlocked,
+                map_zh: &map_zh,
+            });
+            for text in &layout.scene.texts {
+                assert!(!text.text.contains('…') && !text.text.contains("..."), "文本不得含省略号: {:?}", text.text);
+            }
+            let footer: Vec<&Text> = layout.scene.texts.iter().filter(|t| t.y >= layout.height as f32 - 40.0).collect();
+            assert_eq!(footer.len(), 2, "底部应有两行短句: {footer:?}");
+            assert!(footer.iter().any(|t| t.text.contains("F7")), "底部提示必须包含 F7: {footer:?}");
+            for t in &footer {
+                assert!(t.x + est_width(&t.text, t.size) < HUD_WIDTH as f32 - 14.0, "底部行超宽: {:?}", t.text);
+                assert!(est_width(&t.text, t.size) < max_px);
+            }
+            if !unlocked {
+                assert_eq!(footer[0].text, "F7 解锁拖动 · F8 隐藏");
+            }
+        }
+    }
+
+    #[test]
     fn hud_state_visibility_and_click_through_transitions() {
         let mut st = HudState::default();
-        assert!(!st.visible);
+        assert!(st.visible, "默认开启显示悬浮窗");
         assert!(!st.unlocked);
         assert!(st.click_through(), "默认锁定态必须点击穿透");
+        assert!(!st.accepts_input());
+
+        assert!(!st.toggle_visible());
+        assert!(!st.visible);
         assert!(!st.accepts_input());
 
         assert!(st.toggle_visible());
@@ -1028,9 +1126,64 @@ mod tests {
         assert!(!st.toggle_unlock());
         assert!(st.click_through(), "再次锁定恢复点击穿透");
         assert!(!st.accepts_input());
+    }
 
-        assert!(!st.toggle_visible());
-        assert!(!st.visible);
+    #[test]
+    fn default_hud_pos_avoids_legend_and_stays_above_bottom_bar() {
+        for (sw, sh, legend_left, legend_top) in [(1920, 1080, 1500, 222), (3440, 1440, 2440, 237)] {
+            let hud_w = HUD_WIDTH;
+            let hud_h = 420;
+            let legend = (legend_left, legend_top, legend_left + 230, legend_top + 620);
+            let pos = default_hud_pos((0, 0, sw, sh), Some((44, 112, legend_left + 380, sh - 112)), Some(legend), hud_w, hud_h);
+            let rect = (pos.0, pos.1, pos.0 + hud_w, pos.1 + hud_h);
+            // 不相交原生图例（面板右边缘在图例左边缘左侧 16px）。
+            assert!(rect.2 <= legend_left, "{sw}x{sh}: {rect:?} overlaps legend {legend:?}");
+            assert!(pos.0 >= 0 && pos.1 >= 0);
+            assert!(rect.3 <= sh - 100, "{sw}x{sh}: {rect:?} crosses bottom safe line");
+            // 不超出屏幕底边。
+            assert!(rect.3 <= sh, "{rect:?} exceeds screen height {sh}");
+        }
+        // 没有图例信息时的兜底也落在屏幕内且不压底部操作栏。
+        let pos = default_hud_pos((0, 0, 1920, 1080), None, None, HUD_WIDTH, 420);
+        assert!(pos.0 >= 0 && pos.0 + HUD_WIDTH <= 1920);
+        assert!(pos.1 + 420 <= 1080 - 100);
+    }
+
+    #[test]
+    fn countdown_column_is_never_ellipsized_and_labels_fit() {
+        let now = 1_000_000i64;
+        let s = Schedule {
+            server_time_ms: now,
+            vote_counting: false,
+            ongoing: vec![
+                ev("blue-gate", "Harvester", "绝境女王", now - 60_000, now + 2_913_000, false),
+                ev("blue-gate", "VeryLongEnglishEventNameForTest", "这是一个名字特别特别长的事件名称用来测试边界保护", now - 60_000, now + 48_000, false),
+            ],
+            upcoming: vec![ev("blue-gate", "Harvester", "绝境女王", now + 2_913_000, now + 5_000_000, false)],
+            fetched: 0.0,
+            reachable: true,
+        };
+        for followed in [Vec::new(), vec![HARVESTER_HELL_KEY.to_string()]] {
+            let layout = build_layout(&HudInput {
+                map: Some("blue-gate"),
+                seen_event: None,
+                schedule: Some(&s),
+                now_ms: now,
+                followed: &followed,
+                unlocked: false,
+                map_zh: &map_zh,
+            });
+            for row in &layout.rows {
+                assert!(!row.right.contains('…'), "倒计时绝不能被省略号截断: {row:?}");
+            }
+            assert!(layout.rows.iter().any(|r| r.right == "48:33"), "倒计时按 mm:ss 完整显示: {:?}", layout.rows.iter().map(|r| &r.right).collect::<Vec<_>>());
+            // 每条左标签文本不越过右列文本起点。
+            for text in &layout.scene.texts {
+                if text.y > 80.0 && text.size == 13.0 {
+                    assert!(text.x + est_width(&text.text, text.size) <= HUD_WIDTH as f32 - 40.0);
+                }
+            }
+        }
     }
 
     #[test]
