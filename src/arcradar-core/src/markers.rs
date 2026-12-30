@@ -390,6 +390,8 @@ pub struct Cell {
     /// 不论它是否由这些行代表。
     ///
     pub mode: bool,
+    /// 代表行是否为当前进行中活动专属（非永久位掩码且命中 `active_bits`）：绘制加粗琥珀外环与星角标。
+    pub special: bool,
     /// 代表行所属的刷新区域，是 [`MarkerSet::zones`] 的下标：
     /// 区域是一个对象，只画一次，
     /// 它的半径就是要搜索的范围。
@@ -648,6 +650,76 @@ impl KindEvents {
 
 /// 一行是否仅因某个进行中的事件才出现在地图上：它的事件掩码不含任何常驻位，
 /// 且指向一个进行中的事件。
+pub fn row_event_special(row: &Row, kind: &Kind, map: &str, active_bits: &[u8]) -> bool {
+    mode_specific(row, kind, events::event_bits(map), active_bits)
+}
+
+/// 当前地图正在进行、非手工指定活动的专属种类开关（按种类 id 索引）：
+/// 判据复用 [`kind_events`] 的 `exclusive()`（该种类在当前图层没有任何常驻行，每一行都只在活动期存在）
+/// 且该种类在当前图层关联的活动位属于「排期里正在本图进行、非 `manual` 且已在本局生效的位」。
+///
+/// - `master_on == false`（玩家点了「特殊活动」总开关关闭）时不自动开启任何专属种类；
+/// - `manual_off` 中的种类 id 是玩家手动关掉的专属种类，本次会话不再自动打开；
+/// - `active_bits` 为空（没有本局活动在进行）时返回全 `false`。
+pub fn auto_event_kinds(
+    map: &str,
+    kinds: &KindTable,
+    kind_events: &KindEvents,
+    schedule: Option<&crate::events::Schedule>,
+    now_ms: i64,
+    active_bits: &[u8],
+    master_on: bool,
+    manual_off: &std::collections::HashSet<u16>,
+) -> Vec<bool> {
+    let n = kinds.len();
+    if !master_on || active_bits.is_empty() {
+        return vec![false; n];
+    }
+    let table = events::event_bits(map);
+    let mut live_named = Vec::new();
+    if let Some(s) = schedule {
+        for e in s.active(map, now_ms) {
+            if e.manual {
+                continue;
+            }
+            if let Some((_, bit)) = table.iter().find(|(name, _)| *name == e.name)
+                && active_bits.contains(bit)
+                && !live_named.contains(bit)
+            {
+                live_named.push(*bit);
+            }
+        }
+    }
+    // 排期离线（`None`/`Unavailable`）或回包里尚未列出本局图例读到的活动时，
+    // 若 `active_bits` 里有已知事件位，同样按图例实际生效的活动位处理。
+    if live_named.is_empty() {
+        for &(name, bit) in table {
+            let _ = name;
+            if active_bits.contains(&bit) {
+                live_named.push(bit);
+            }
+        }
+    }
+
+    let mut out = vec![false; n];
+    for (id, ke) in kind_events.iter().enumerate().take(n) {
+        if !ke.exclusive() || manual_off.contains(&(id as u16)) {
+            continue;
+        }
+        let linked = ke.events().iter().any(|e| {
+            table
+                .iter()
+                .find(|(name, _)| *name == e.event)
+                .is_some_and(|(_, bit)| live_named.contains(bit))
+        });
+        if linked {
+            out[id] = true;
+        }
+    }
+    out
+}
+
+/// 一行是否仅因某个进行中的事件才出现在地图上（私有实现）。
 fn mode_specific(row: &Row, kind: &Kind, table: &[(&str, u8)], active_bits: &[u8]) -> bool {
     event_mask(row, kind, table)
         .is_some_and(|m| m & 1 == 0 && active_bits.iter().any(|b| *b < 64 && m & (1 << b) != 0))
@@ -737,6 +809,26 @@ pub fn decimate(
     origin: (f64, f64),
     max: usize,
 ) -> Decimated {
+    decimate_budgeted(set, kinds, screen, mode, &[], visible, cell_px, origin, max, max)
+}
+
+/// 把活动专属点与常驻点分开给预算的抽稀：活动专属点最多占 `special_max` 个格子，
+/// 常驻点占满剩余全部 `max` 预算（专属点没用掉的份额自动留给常驻点）。
+/// 因此 `special_max = max / 3` 时，撤离点、上锁的房间等常驻核心点永远拿得到至少 2/3 的预算，
+/// 不会被密集的活动专属点挤掉。
+#[allow(clippy::too_many_arguments)]
+pub fn decimate_budgeted(
+    set: &MarkerSet,
+    kinds: &KindTable,
+    screen: &[(f32, f32)],
+    mode: &[bool],
+    special: &[bool],
+    visible: &dyn Fn(&Cell) -> bool,
+    cell_px: f64,
+    origin: (f64, f64),
+    max: usize,
+    special_max: usize,
+) -> Decimated {
     struct Best {
         cell: Cell,
         priority: u8,
@@ -754,7 +846,17 @@ pub fn decimate(
         let (cx, cy) = (gx.floor() as i32, gy.floor() as i32);
         let to_centre = (gx - (cx as f64 + 0.5)).hypot(gy - (cy as f64 + 0.5)) * cell_px;
         let best = cells.entry((cx, cy)).or_insert(Best {
-            cell: Cell { row: i as u32, x, y, kind: row.kind, count: 0, others: 0, mode: false, zone: None },
+            cell: Cell {
+                row: i as u32,
+                x,
+                y,
+                kind: row.kind,
+                count: 0,
+                others: 0,
+                mode: false,
+                special: special.get(i).copied().unwrap_or(false),
+                zone: None,
+            },
             priority: u8::MAX,
             to_centre: f64::INFINITY,
             members: Vec::new(),
@@ -768,6 +870,7 @@ pub fn decimate(
             best.cell.y = y;
             best.cell.kind = row.kind;
             best.cell.zone = zone;
+            best.cell.special = special.get(i).copied().unwrap_or(false);
             best.priority = kind.priority;
             best.to_centre = to_centre;
         }
@@ -787,19 +890,30 @@ pub fn decimate(
         best.cell.count = same as u32;
         best.cell.others = (best.members.len() - same) as u32;
     }
-    let mut out: Vec<(u8, Cell)> = cells
-        .into_values()
-        .filter(|b| visible(&b.cell))
-        .map(|b| (b.priority, b.cell))
-        .collect();
-    out.sort_unstable_by(|a, b| {
+    let mut regular: Vec<(u8, Cell)> = Vec::new();
+    let mut specials: Vec<(u8, Cell)> = Vec::new();
+    for b in cells.into_values().filter(|b| visible(&b.cell)) {
+        if b.cell.special {
+            specials.push((b.priority, b.cell));
+        } else {
+            regular.push((b.priority, b.cell));
+        }
+    }
+    let cmp = |a: &(u8, Cell), b: &(u8, Cell)| {
         (a.0, a.1.y, a.1.x).partial_cmp(&(b.0, b.1.y, b.1.x)).unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let dropped = out.len().saturating_sub(max);
-    out.truncate(max);
+    };
+    specials.sort_unstable_by(cmp);
+    regular.sort_unstable_by(cmp);
+    let total_alive = regular.len() + specials.len();
+    specials.truncate(special_max.min(max));
+    let regular_cap = max.saturating_sub(specials.len());
+    regular.truncate(regular_cap);
+    let mut out = regular;
+    out.extend(specials);
+    out.sort_unstable_by(cmp);
     Decimated {
+        dropped: total_alive.saturating_sub(out.len()),
         cells: out.into_iter().map(|(_, cell)| cell).collect(),
-        dropped,
     }
 }
 
@@ -816,6 +930,7 @@ pub struct Decimated {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::{Event, Schedule};
     use crate::geo::MapRect;
 
     const KINDS: &str = r##"[
@@ -1057,9 +1172,9 @@ mod tests {
             cells,
             [
                 // 单元 (0,0) 里是撤离点与安全破口（种类不同）：数字只数撤离点自己，另一个记在 `others`。
-                Cell { row: 0, x: 5.0, y: 5.0, kind: EXTRACTION, count: 1, others: 1, mode: false, zone: None },
-                Cell { row: 6, x: 35.0, y: 15.0, kind: HATCH, count: 1, others: 0, mode: false, zone: None },
-                Cell { row: 3, x: 25.0, y: 5.0, kind: BASE_CONTAINER, count: 1, others: 0, mode: false, zone: None },
+                Cell { row: 0, x: 5.0, y: 5.0, kind: EXTRACTION, count: 1, others: 1, mode: false, special: false, zone: None },
+                Cell { row: 6, x: 35.0, y: 15.0, kind: HATCH, count: 1, others: 0, mode: false, special: false, zone: None },
+                Cell { row: 3, x: 25.0, y: 5.0, kind: BASE_CONTAINER, count: 1, others: 0, mode: false, special: false, zone: None },
             ],
             "priority first, then position; rows that are not selected are not counted"
         );
@@ -1068,7 +1183,7 @@ mod tests {
         // 所以数字仍是 2 —— 它们是同种类的两个独立物件。
         let tie = dense(&set, &[(1, 1.0, 1.0), (7, 8.0, 8.0)]);
         let cells = decimate(&set, &kinds, &tie, &[], &|_| true, 10.0, (0.0, 0.0), 100).cells;
-        assert_eq!(cells, [Cell { row: 7, x: 8.0, y: 8.0, kind: 3, count: 2, others: 0, mode: false, zone: None }]);
+        assert_eq!(cells, [Cell { row: 7, x: 8.0, y: 8.0, kind: 3, count: 2, others: 0, mode: false, special: false, zone: None }]);
 
         let empty = decimate(&set, &kinds, &dense(&set, &[]), &[], &|_| true, 10.0, (0.0, 0.0), 100).cells;
         assert!(empty.is_empty());
@@ -1147,7 +1262,7 @@ mod tests {
         // 两个保险箱相距 5 px：10 px 网格的一个单元，由靠右的那个代表。
         let screen = dense(&set, &[(1, 2.0, 5.0), (7, 7.0, 5.0)]);
         let before = decimate(&set, &kinds, &screen, &[], &|_| true, 10.0, (0.0, 0.0), 100).cells;
-        assert_eq!(before, [Cell { row: 7, x: 7.0, y: 5.0, kind: 3, count: 2, others: 0, mode: false, zone: None }]);
+        assert_eq!(before, [Cell { row: 7, x: 7.0, y: 5.0, kind: 3, count: 2, others: 0, mode: false, special: false, zone: None }]);
 
         // 地图向右移动 5 px。固定在屏幕上的网格此时在两行之间有一条单元边界，
         // 两个都会画出。
@@ -1158,7 +1273,7 @@ mod tests {
         // 锚定在地图上，地图同样移动了 5 px：
         // 还是同一个单元、同一行，只是靠右了 5 px。
         let after = decimate(&set, &kinds, &moved, &[], &|_| true, 10.0, (5.0, 0.0), 100).cells;
-        assert_eq!(after, [Cell { row: 7, x: 12.0, y: 5.0, kind: 3, count: 2, others: 0, mode: false, zone: None }]);
+        assert_eq!(after, [Cell { row: 7, x: 12.0, y: 5.0, kind: 3, count: 2, others: 0, mode: false, special: false, zone: None }]);
     }
 
     /// 寒潮正在进行且只打开了撤离点：第 2、5、12 行是模式自有的。
@@ -1180,15 +1295,126 @@ mod tests {
         // 而该单元属于模式，因为其中一行是模式自有的。两者种类不同，所以数字只数撤离点自己。
         let screen = dense(&set, &[(0, 5.0, 5.0), (2, 6.0, 6.0)]);
         let cells = decimate(&set, &kinds, &screen, &mode, &|_| true, 10.0, (0.0, 0.0), 100).cells;
-        assert_eq!(cells, [Cell { row: 0, x: 5.0, y: 5.0, kind: EXTRACTION, count: 1, others: 1, mode: true, zone: None }]);
+        assert_eq!(cells, [Cell { row: 0, x: 5.0, y: 5.0, kind: EXTRACTION, count: 1, others: 1, mode: true, special: false, zone: None }]);
         // 撤离点与暗门（种类不同），没有模式自有的行：不属于模式，数字只数撤离点自己。
         let screen = dense(&set, &[(0, 5.0, 5.0), (6, 6.0, 6.0)]);
         let cells = decimate(&set, &kinds, &screen, &mode, &|_| true, 10.0, (0.0, 0.0), 100).cells;
-        assert_eq!(cells, [Cell { row: 0, x: 5.0, y: 5.0, kind: EXTRACTION, count: 1, others: 1, mode: false, zone: None }]);
+        assert_eq!(cells, [Cell { row: 0, x: 5.0, y: 5.0, kind: EXTRACTION, count: 1, others: 1, mode: false, special: false, zone: None }]);
         // 未被选中的行的标志会被忽略：第 12 行不在这里的屏幕上。
         let screen = dense(&set, &[(12, 5.0, 5.0)]);
         let cells = decimate(&set, &kinds, &screen, &mode, &|_| true, 10.0, (0.0, 0.0), 100).cells;
-        assert_eq!(cells, [Cell { row: 12, x: 5.0, y: 5.0, kind: 5, count: 1, others: 0, mode: true, zone: None }]);
+        assert_eq!(cells, [Cell { row: 12, x: 5.0, y: 5.0, kind: 5, count: 1, others: 0, mode: true, special: false, zone: None }]);
+    }
+
+    #[test]
+    fn auto_event_kinds_selects_only_exclusive_kinds_of_live_non_manual_events() {
+        let kinds = KindTable::builtin();
+        // 雪堆：寒潮专属（蓝门位 9）；夜间奇袭自带部分位置；普通容器有常驻位。
+        let rows = r#"{"map":"blue-gate","rows":[
+          {"lat":0.0,"lng":0.0,"category":"events","subcategory":"snow_pile","eventConditionMask":512},
+          {"lat":10.0,"lng":0.0,"category":"events","subcategory":"snow_pile","eventConditionMask":512},
+          {"lat":20.0,"lng":0.0,"category":"containers","subcategory":"base_container","eventConditionMask":512},
+          {"lat":30.0,"lng":0.0,"category":"containers","subcategory":"base_container","eventConditionMask":1},
+          {"lat":40.0,"lng":0.0,"category":"locations","subcategory":"extraction","eventConditionMask":1},
+          {"lat":50.0,"lng":0.0,"category":"events","subcategory":"piano","eventConditionMask":256}
+        ]}"#;
+        let set = MarkerSet::from_json(rows, &kinds).expect("rows parse");
+        let ke = kind_events(&set, &kinds, 0);
+        let now = 1_000_000i64;
+        let s = Schedule {
+            server_time_ms: now,
+            vote_counting: false,
+            ongoing: vec![
+                Event { map: "blue-gate".into(), name: "Cold Snap".into(), cn_name: "寒潮".into(), start_ms: now - 10_000, end_ms: now + 600_000, manual: false },
+                Event { map: "blue-gate".into(), name: "Lush Blooms".into(), cn_name: "收获季节".into(), start_ms: i64::MIN, end_ms: i64::MAX, manual: true },
+            ],
+            upcoming: vec![],
+            fetched: 0.0,
+            reachable: true,
+        };
+        let snow = usize::from(kinds.id_of("events", "snow_pile").unwrap());
+        let base = usize::from(kinds.id_of("containers", "base_container").unwrap());
+        let piano = usize::from(kinds.id_of("events", "piano").unwrap());
+        assert!(ke[snow].exclusive() && !ke[base].exclusive(), "雪堆纯事件、基地容器含常驻行");
+        assert!(piano < kinds.len());
+
+        // 寒潮与收获季节（位 6）都激活，但只有寒潮有专属种类 → 只有雪堆被自动打开。
+        let auto = auto_event_kinds("blue-gate", &kinds, &ke, Some(&s), now, &[9, 6], true, &std::collections::HashSet::new());
+        assert!(auto[snow], "寒潮进行时应自动开启雪堆");
+        assert!(!auto[base], "有常驻行的容器种类不自动开启");
+        assert!(!auto[piano], "未进行的活动专属种类不自动开启");
+
+        // 玩家手动关掉「特殊活动」总开关 → 不自动开启。
+        let off = auto_event_kinds("blue-gate", &kinds, &ke, Some(&s), now, &[9], false, &std::collections::HashSet::new());
+        assert!(!off.iter().any(|v| *v));
+
+        // 玩家手动关掉了雪堆 kind → 雪堆不自动开启。
+        let mut manual_off = std::collections::HashSet::new();
+        manual_off.insert(snow as u16);
+        let manual = auto_event_kinds("blue-gate", &kinds, &ke, Some(&s), now, &[9], true, &manual_off);
+        assert!(!manual[snow], "玩家手动关掉的专属 kind 不得强行打开");
+
+        // 活动结束（active_bits 为空）→ 不再自动开启。
+        let ended = auto_event_kinds("blue-gate", &kinds, &ke, Some(&s), now, &[], true, &std::collections::HashSet::new());
+        assert!(!ended.iter().any(|v| *v));
+
+        // 只有手工事件（manual=true）进行时 → 不触发自动叠加。
+        let manual_sched = Schedule { ongoing: vec![s.ongoing[1].clone()], ..s.clone() };
+        let man_auto = auto_event_kinds("blue-gate", &kinds, &ke, Some(&manual_sched), now, &[], true, &std::collections::HashSet::new());
+        assert!(!man_auto.iter().any(|v| *v));
+    }
+
+    #[test]
+    fn auto_kinds_force_default_off_exclusive_kind_into_selection() {
+        let kinds = KindTable::builtin();
+        // 蓝门雪堆（寒潮位 9），默认关闭。
+        let rows = r#"{"map":"blue-gate","rows":[
+          {"lat":10.0,"lng":10.0,"category":"events","subcategory":"snow_pile","eventConditionMask":512}
+        ]}"#;
+        let set = MarkerSet::from_json(rows, &kinds).expect("rows parse");
+        let snow = kinds.id_of("events", "snow_pile").unwrap();
+        let enabled = kinds.defaults();
+        assert!(!enabled[usize::from(snow)], "雪堆默认关闭");
+        // 未开自动叠加时，默认关闭的雪堆在 `explicit = false` 且事件进行中时仍按原 select 规则画出（行掩码非永久），
+        // 这里验证 auto_kinds 在图层不符/事件未进行时不选入、事件进行且开关关闭时 `eff_enabled` 叠加生效。
+        let auto = auto_event_kinds("blue-gate", &kinds, &kind_events(&set, &kinds, 0), None, 0, &[9], true, &std::collections::HashSet::new());
+        assert!(auto[usize::from(snow)], "auto_event_kinds 选中寒潮专属雪堆");
+        // 把 auto 叠加到 `eff_enabled`（渲染层调用方式）后即使 `explicit = true` 也选中。
+        let mut eff_enabled = enabled.clone();
+        for (e, a) in eff_enabled.iter_mut().zip(&auto) { *e |= *a; }
+        let named = vec![true; kinds.len()];
+        let picked = select(&set, &kinds, 0, &eff_enabled, &named, &[9], &mut Vec::new());
+        assert_eq!(picked.rows, vec![0], "自动叠加开启覆盖关闭的 exclusive kind");
+    }
+
+    #[test]
+    fn decimate_budgeted_never_lets_dense_specials_crowd_out_core_permanent_markers() {
+        let kinds = KindTable::builtin();
+        // 2 个常驻核心点（撤离点 prio 0、上锁房间 prio 1）+ 300 个密集活动专属点（地堡 prio 8，带寒潮位 9）。
+        let mut items = vec![
+            r#"{"lat":0.0,"lng":0.0,"category":"locations","subcategory":"extraction"}"#.to_string(),
+            r#"{"lat":5000.0,"lng":5000.0,"category":"locations","subcategory":"locked_room"}"#.to_string(),
+        ];
+        for i in 0..300 {
+            items.push(format!(r#"{{"lat":100.0,"lng":{},"category":"events","subcategory":"bunker","eventConditionMask":512}}"#, 100 + i * 20));
+        }
+        let rows_json = format!(r#"{{"map":"blue-gate","rows":[{}]}}"#, items.join(","));
+        let set = MarkerSet::from_json(&rows_json, &kinds).expect("rows parse");
+        let mut screen = vec![(f32::NAN, f32::NAN); set.rows.len()];
+        screen[0] = (100.0, 100.0);
+        screen[1] = (130.0, 100.0);
+        for i in 0..300 {
+            screen[2 + i] = (400.0 + (i % 30) as f32 * 35.0, 300.0 + (i / 30) as f32 * 35.0);
+        }
+        let mut special = vec![false; set.rows.len()];
+        for s in special.iter_mut().skip(2) { *s = true; }
+        let max = 30;
+        let d = decimate_budgeted(&set, &kinds, &screen, &special, &special, &|_| true, 20.0, (0.0, 0.0), max, max / 3);
+        assert!(d.cells.iter().any(|c| c.kind == kinds.id_of("locations", "extraction").unwrap()), "撤离点必须保留");
+        assert!(d.cells.iter().any(|c| c.kind == kinds.id_of("locations", "locked_room").unwrap()), "上锁房间必须保留");
+        let special_count = d.cells.iter().filter(|c| c.special).count();
+        assert!(special_count <= max / 3, "专属点最多占 1/3 预算: {special_count}");
+        assert!(d.cells.len() >= 2 + max / 3, "专属点占满 1/3 时其余预算全给常驻点: {}", d.cells.len());
     }
 
     /// 离线点位文件的字节：明文头（`FORMAT`、行数、种类表指纹），

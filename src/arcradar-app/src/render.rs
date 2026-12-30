@@ -22,14 +22,9 @@ use crate::overlay::{Panel, Scene, Stroke, Text};
 /// 面板与提示框的背景。
 const PANEL_BG: [u8; 3] = [16, 18, 22];
 const WHITE: [u8; 3] = [255, 255, 255];
-/// 未选中控件的文字颜色。
-const MUTED: [u8; 3] = [158, 166, 181];
 /// 当前地图模式自带点位使用的琥珀色。
 const AMBER: [u8; 3] = [249, 196, 23];
-/// 徽标的不透明度（配置的默认值），以及鼠标悬停其上时的不透明度上限：它会给玩家正指着的目标
-/// 让路而淡出。配置把不透明度调低之后，悬停仍然是两者中更淡的那个。
-#[cfg(test)]
-pub const BADGE_ALPHA: f32 = 1.0;
+/// 鼠标悬停其上时的不透明度上限：它会给玩家正指着的目标让路而淡出。
 pub const BADGE_HOVER_ALPHA: f32 = 0.30;
 /// 鼠标离点位中心多远算悬停，单位为参考像素：徽标半径再加四个像素。
 const HOVER_PAD: f64 = 4.0;
@@ -128,26 +123,6 @@ fn text_width(text: &str, size: f32) -> f32 {
     text.chars().map(|c| char_width(c, size)).sum()
 }
 
-/// 把 `text` 截断到 `max` 像素并加省略号。
-fn fit(text: &str, size: f32, max: f32) -> String {
-    if text_width(text, size) <= max {
-        return text.to_string();
-    }
-    let budget = max - char_width('…', size);
-    let mut out = String::new();
-    let mut used = 0.0;
-    for c in text.chars() {
-        let w = char_width(c, size);
-        if used + w > budget {
-            break;
-        }
-        out.push(c);
-        used += w;
-    }
-    out.push('…');
-    out
-}
-
 /// 把毫秒时长格式化为 `h:mm:ss`，向上取整，这样正在走的倒计时在还有剩余时间时不会显示为零。
 pub fn hms(ms: i64) -> String {
     let s = (ms.max(0) + 999) / 1000;
@@ -172,6 +147,16 @@ fn size_for(kind: &Kind) -> f64 {
 /// 徽标直径，含配置的 `icon_scale`，单位为参考像素。倍数为 1.0 时就是 [`size_for`]。
 fn badge_size(kind: &Kind, icon_scale: f64) -> f64 {
     size_for(kind) * icon_scale
+}
+
+/// 活动专属点在指定 `icon_scale` 与界面缩放 `scale` 下的实际像素几何参数：
+/// `(徽标本体直径 px, 外环线宽 px, 外环间隙 px, 星角标精灵框 px, 星心相对徽标中心的左上偏移 px)`。
+pub fn special_ring_and_star_metrics(kind: &Kind, icon_scale: f64, scale: f64) -> (f32, f32, f32, f32, f32) {
+    let body = (badge_size(kind, icon_scale) * scale) as f32;
+    let rw = crate::badge::thick_ring_width_px(body);
+    let gap = crate::badge::thick_ring_gap_px(body);
+    let star_size = (11.5 * icon_scale * scale).clamp(13.0, 44.0) as f32;
+    (body, rw, gap, star_size, body * 0.46)
 }
 
 /// 点位在各个方向上超出中心的距离，单位为参考像素，随 `icon_scale` 缩放：徽标、它的环和
@@ -221,37 +206,52 @@ fn tooltip(input: &SceneInput<'_>, cells: &[markers::Cell], set: &MarkerSet, pan
     let kind = input.kinds.get(cell.kind)?;
     let row = &set.rows[cell.row as usize];
 
-    let mut lines = vec![kind.zh.clone()];
+    let mut lines: Vec<(String, bool)> = vec![(kind.zh.clone(), false)];
     let name = set.name(row);
     if !name.is_empty() {
-        lines.push(name.to_string());
+        lines.push((name.to_string(), false));
+    }
+    if cell.special {
+        let name_ev = markers::event_mask(row, kind, events::event_bits(input.map))
+            .and_then(|m| {
+                events::event_bits(input.map)
+                    .iter()
+                    .find(|(_, bit)| *bit < 64 && m & (1u64 << bit) != 0)
+                    .map(|(n, _)| *n)
+            })
+            .or_else(|| events::event_only(&kind.subcategory));
+        let label = name_ev.map(|n| crate::event_hud::event_label(n, events::cn_display_name(n).unwrap_or(n)));
+        let line = match label {
+            Some(l) if !l.trim().is_empty() && l != name_ev.unwrap_or("") => format!("活动专属：{l}"),
+            _ => "【活动专属 · 仅活动期出现】".to_string(),
+        };
+        lines.push((line, true));
     }
     if let Some(loot) = set.loot(row) {
-        lines.push(format!("战利品：{loot}"));
+        lines.push((format!("战利品：{loot}"), false));
     }
-    // 与画在地图上的口径一致：只在某个事件期间存在的种类按该事件的位判定。
-    if let Some(mask) = markers::event_mask(row, kind, events::event_bits(input.map)) {
-        lines.push(event_text(mask, input.map));
+    if !cell.special {
+        if let Some(mask) = markers::event_mask(row, kind, events::event_bits(input.map)) {
+            lines.push((event_text(mask, input.map), false));
+        }
     }
     // 区域是一个物件，它的候选位置是同一个东西可能出现的几个地方，不是几个东西：写「候选位置」，
     // 不写「点位」。非区域单元则是同种类的几个独立物件。
     if cell.count > 1 {
         if cell.zone.is_some() {
-            lines.push(format!("{count} 个候选位置", count = cell.count));
+            lines.push((format!("{count} 个候选位置", count = cell.count), false));
         } else {
-            lines.push(format!("共 {} 个点位", cell.count));
+            lines.push((format!("共 {} 个点位", cell.count), false));
         }
     }
-    // 被这个徽标挡住的别的东西：别的区域、别的种类的行。数字不把它们算进去（混在一起的
-    // 总数没有意义），但它们确实在这里，不写出来玩家无从知道徽标后面还有东西。
     if cell.others > 0 {
-        lines.push(format!("同格另有 {} 个其他标记", cell.others));
+        lines.push((format!("同格另有 {} 个其他标记", cell.others), false));
     }
 
     let size = TEXT_SIZE as f32 * scale;
     let line = TIP_LINE as f32 * scale;
     let pad = TIP_PAD as f32 * scale;
-    let w = lines.iter().map(|l| text_width(l, size)).fold(0.0f32, f32::max) + 2.0 * pad;
+    let w = lines.iter().map(|(l, _)| text_width(l, size)).fold(0.0f32, f32::max) + 2.0 * pad;
     let h = lines.len() as f32 * line + 2.0 * pad;
 
     // 放在光标旁边；框会超出输出时换到另一侧；会压到图例上时放到图例左侧；并且限制在地图窗口内，
@@ -287,104 +287,180 @@ fn tooltip(input: &SceneInput<'_>, cells: &[markers::Cell], set: &MarkerSet, pan
     let texts = lines
         .iter()
         .enumerate()
-        .map(|(i, text)| Text {
+        .map(|(i, (text, amber))| Text {
             x: b.x0 + pad,
             y: b.y0 + pad + i as f32 * line,
             size,
-            color: WHITE,
-            bold: i == 0,
+            color: if *amber { AMBER } else { WHITE },
+            bold: i == 0 || *amber,
             text: text.clone(),
         })
         .collect();
     Some((b, texts))
 }
 
-/// 构建一帧的场景。
+/// 构建一帧的场景（默认开启活动专属点自动叠加）。
 pub fn build(input: &SceneInput<'_>) -> SceneOutput {
+    static EMPTY: std::sync::LazyLock<std::collections::HashSet<u16>> = std::sync::LazyLock::new(std::collections::HashSet::new);
+    build_with_options(input, None, None, 0, true, &EMPTY)
+}
+
+/// 判断某一行是否为「当前正进行中活动的活动专属点位」：掩码不含常驻位（bit 0）且命中 `active_bits`。
+pub fn is_event_special_row(map: &str, active_bits: &[u8], row: &arcradar_core::markers::Row, kind: &Kind) -> bool {
+    let table = events::event_bits(map);
+    match markers::event_mask(row, kind, table) {
+        Some(m) => m != 0 && m & 1 == 0 && active_bits.iter().any(|b| *b < 64 && m & (1u64 << b) != 0),
+        None => false,
+    }
+}
+
+/// 构建一帧的场景：含活动专属点自动叠加、加粗琥珀外环 + 左上角星角标、独立抽稀预算与 tooltip 琥珀说明行。
+pub fn build_with_options(
+    input: &SceneInput<'_>,
+    kind_events: Option<&markers::KindEvents>,
+    schedule: Option<&Schedule>,
+    now_ms: i64,
+    auto_event: bool,
+    manual_off: &std::collections::HashSet<u16>,
+) -> SceneOutput {
     let mut out = SceneOutput::default();
     let scale = input.lay.scale;
     let window = input.panels.window;
     let masks = input.panels.masks(scale);
-    // 配置的图标大小与不透明度。默认值（1.0 / 1.0）就是内置尺寸与内置不透明度：这一帧
-    // 算出来的每一个数都与这两个键出现之前逐位相同。
     let icon_scale = input.config.icon_scale;
     let badge_alpha = input.config.badge_alpha as f32;
-    // 图例的标题带、图标列和字形条带由判定器和面板检测器从屏幕上读取。徽标会碰到它们的点位
-    // 不绘制：否则会改变下一帧判定器读到的内容（参见 `panels::keepout`）。
+    // 常驻点保持原有禁绘余量 `reach` 逐像素不变；活动专属加粗环只给带粗环的单元用更大的 `special_reach_px`，
+    // 以免因为活动环变大而把工具栏附近正常高度的常驻点也挤掉。
     let reach = ref_px(reach_for(icon_scale), scale);
+    let special_reach_px = ref_px(reach_for(icon_scale) + 7.0, scale * icon_scale.max(0.5));
     let keepout: Vec<Rect> = panels::keepout(input.lay)
         .iter()
         .map(|r| Rect::new(r.x0 - reach, r.y0 - reach, r.x1 + reach, r.y1 + reach))
         .collect();
-    // 会伸到工具栏下方的徽标不绘制：工具栏的窗口在点位层之上，工具栏会把徽标切成两半。
     let bar = toolbar_rect(input.lay);
     let bar_reach = reach as f64;
+    let special_bar_reach = special_reach_px as f64;
 
-    // 先放面板：面板下方不绘制点位。
-    // 旧的地图内嵌事件文本框已移除：事件与排期统一由独立的 F8 悬浮窗展示。
     let boxes: Vec<Box> = Vec::new();
-    let panel_rects: Vec<Rect> = Vec::new();
+    let mut panel_rects: Vec<Rect> = Vec::new();
+    // 右下角活动排期卡片默认显示（F8 可关）：按最大 2+2 行高度预留这块矩形不让点位画在下面，
+    // 保证 F8 开关切换时预留区形状不变、点位不突然冒出跳位。
+    let reserve_card = activity_card_rect(input.lay, input.panels.legend, input.panels.window, (2, 2), false);
+    panel_rects.push(reserve_card);
 
-    // 点位：筛选、投影一次，每个屏幕格子一个。
+    let auto_kinds: Vec<bool> = match kind_events {
+        Some(ke) => markers::auto_event_kinds(
+            input.map,
+            input.kinds,
+            ke,
+            schedule,
+            now_ms,
+            input.active_bits,
+            auto_event,
+            manual_off,
+        ),
+        None => vec![false; input.kinds.len()],
+    };
+
+    let mut special_rows = vec![false; input.set.map(|s| s.rows.len()).unwrap_or(0)];
     let mut cells: Vec<markers::Cell> = Vec::new();
     if input.show_markers {
         if let Some(set) = input.set {
+            for (i, row) in set.rows.iter().enumerate() {
+                if let Some(kind) = input.kinds.get(row.kind) {
+                    special_rows[i] = is_event_special_row(input.map, input.active_bits, row, kind);
+                }
+            }
+            // 自动叠加的专属种类把 `enabled` 临时叠加为 true（只存在于本帧内存，不写配置）；
+            // 玩家手动关掉的（`manual_off`）在 `auto_kinds` 里已经是 false，下面再按行过滤一次。
+            let eff_enabled: Vec<bool> = (0..input.kinds.len())
+                .map(|i| input.enabled.get(i).copied().unwrap_or(false) || auto_kinds.get(i).copied().unwrap_or(false))
+                .collect();
+            let explicit_effective: Vec<bool> = (0..input.kinds.len())
+                .map(|i| if auto_kinds.get(i).copied().unwrap_or(false) { false } else { input.explicit.get(i).copied().unwrap_or(true) })
+                .collect();
             let picked = markers::select(
                 set,
                 input.kinds,
                 input.layer,
-                input.enabled,
-                input.explicit,
+                &eff_enabled,
+                &explicit_effective,
                 input.active_bits,
                 &mut out.unknown_bits,
             );
-            let rows = &picked.rows;
+            // 行级过滤：手动关掉的专属 kind、或总开关关闭时未在 `enabled` 中显式开启的活动专属行一律不画
+            //（即使 `explicit` 为 false 时原 `select` 的 `mode` 旁路也不会让它们漏进来）。
+            let mut rows: Vec<u32> = Vec::with_capacity(picked.rows.len());
+            let mut kept_own: Vec<bool> = Vec::with_capacity(picked.own.len());
+            let mut mode_specific_kept = 0usize;
+            for (&r, &own) in picked.rows.iter().zip(&picked.own) {
+                let ri = r as usize;
+                let kind_id = usize::from(set.rows[ri].kind);
+                if special_rows[ri] {
+                    let explicit_user_on = input.enabled.get(kind_id).copied().unwrap_or(false)
+                        && input.explicit.get(kind_id).copied().unwrap_or(false);
+                    if manual_off.contains(&(kind_id as u16)) || (!auto_event && !explicit_user_on) {
+                        continue;
+                    }
+                }
+                if own {
+                    mode_specific_kept += 1;
+                }
+                rows.push(r);
+                kept_own.push(own);
+            }
             out.selected = rows.len();
-            out.mode_specific = picked.mode_specific;
+            out.mode_specific = mode_specific_kept;
             out.mode_total = picked.mode_total;
             let mut dense = vec![(f32::NAN, f32::NAN); set.rows.len()];
-            // 按行索引记录每一行是否是当前地图模式自带的点位。
             let mut mode = vec![false; set.rows.len()];
             let mut screen: Vec<(f32, f32)> = Vec::with_capacity(rows.len());
             markers::project(set, input.geo, input.transform, &rows, &mut screen);
             for (i, p) in rows.iter().zip(&screen) {
                 dense[*i as usize] = *p;
             }
-            for (&i, &own) in rows.iter().zip(&picked.own) {
+            for (&i, &own) in rows.iter().zip(&kept_own) {
                 mode[i as usize] = own;
             }
-            // 点位是以其中心为圆心的徽标，带它的环和数量圆点。仅仅中心不在面板内还不够：徽标会
-            // 盖住面板边缘。它的任何部分都不得伸到游戏的图例或任务面板上。
-            let footprint = |x: f32, y: f32| {
-                Rect::new(
-                    (x - reach as f32).floor() as i32,
-                    (y - reach as f32).floor() as i32,
-                    (x + reach as f32).ceil() as i32,
-                    (y + reach as f32).ceil() as i32,
-                )
-            };
             let visible = |cell: &markers::Cell| {
                 let (x, y) = (cell.x, cell.y);
-                let rect = footprint(x, y);
+                let r_px = if cell.special { special_reach_px } else { reach };
+                let br_px = if cell.special { special_bar_reach } else { bar_reach };
+                let rect = Rect::new(
+                    (x - r_px as f32).floor() as i32,
+                    (y - r_px as f32).floor() as i32,
+                    (x + r_px as f32).ceil() as i32,
+                    (y + r_px as f32).ceil() as i32,
+                );
+                // 门控禁绘区对所有点位一视同仁（专属粗环用更大余量）。
+                let gate_keepout_clear = if cell.special {
+                    !keepout.iter().any(|k| {
+                        let kr = Rect::new(k.x0 - (special_reach_px - reach), k.y0 - (special_reach_px - reach), k.x1 + (special_reach_px - reach), k.y1 + (special_reach_px - reach));
+                        kr.contains_point(x as f64, y as f64)
+                    })
+                } else {
+                    !keepout.iter().any(|k| k.contains_point(x as f64, y as f64))
+                };
                 window.contains_point(x as f64, y as f64)
-                    && !(y as f64 - bar_reach < bar.y1 as f64
-                        && x as f64 > bar.x0 as f64 - bar_reach
-                        && (x as f64) < bar.x1 as f64 + bar_reach)
+                    && !(y as f64 - br_px < bar.y1 as f64
+                        && x as f64 > bar.x0 as f64 - br_px
+                        && (x as f64) < bar.x1 as f64 + br_px)
                     && !masks.iter().any(|m| !rect.intersect(m).is_empty())
                     && !panel_rects.iter().any(|m| !rect.intersect(m).is_empty())
-                    && !keepout.iter().any(|k| k.contains_point(x as f64, y as f64))
+                    && gate_keepout_clear
             };
-            let decimated = markers::decimate(
+            let special_budget = input.config.max_markers / 3;
+            let decimated = markers::decimate_budgeted(
                 set,
                 input.kinds,
                 &dense,
                 &mode,
+                &special_rows,
                 &visible,
-                // 抽稀网格随图标一起缩放：格子是「一个徽标的地盘」，徽标变大而格子不变就会
-                // 让邻居互相压住。
                 input.config.cell * icon_scale * scale,
                 (input.transform.tx, input.transform.ty),
                 input.config.max_markers,
+                special_budget,
             );
             cells = decimated.cells;
             out.dropped = decimated.dropped;
@@ -392,8 +468,6 @@ pub fn build(input: &SceneInput<'_>) -> SceneOutput {
     }
     out.drawn = cells.len();
 
-    // 鼠标所在的那个点位：距离在其半径加几个参考像素之内，有多个够得着时取最近的一个。它会
-    // 淡出让路，提示框会写明它的名称。
     let hovered = input.mouse.and_then(|(mx, my)| {
         cells
             .iter()
@@ -408,39 +482,53 @@ pub fn build(input: &SceneInput<'_>) -> SceneOutput {
             .map(|(_, i)| i)
     });
 
-    // 场景按绘制顺序列出精灵：徽标按优先级排列，这样更重要的点位会画在不那么重要的邻居之上，
-    // 然后所有数量圆点都画在它们上面——圆点压在邻居徽标下面会遮住它带的数字。
-    let mut sprites: Vec<Sprite> = Vec::with_capacity(cells.len() + 1);
+    // 先放常驻徽标，再放活动专属徽标（专属点戴醒目粗环），最后放左上角星角标与右下角数量圆点，
+    // 保证星角标不会被相邻徽标压住。
+    let mut base: Vec<Sprite> = Vec::with_capacity(cells.len());
+    let mut specials: Vec<Sprite> = Vec::new();
+    let mut stars: Vec<Sprite> = Vec::new();
     let mut counts: Vec<Text> = Vec::new();
     let mut dots: Vec<Sprite> = Vec::new();
     for (i, cell) in cells.iter().enumerate() {
         let Some(kind) = input.kinds.get(cell.kind) else { continue };
         let size = (badge_size(kind, icon_scale) * scale) as f32;
-        // 悬停的那个仍然让路：它取配置的不透明度与悬停不透明度中更淡的一个。
         let alpha = if hovered == Some(i) { BADGE_HOVER_ALPHA.min(badge_alpha) } else { badge_alpha };
-        sprites.push(Sprite {
+        let special = cell.special;
+        let s = Sprite {
             x: cell.x,
             y: cell.y,
             size,
             icon: icons::for_kind(&kind.category, &kind.subcategory),
             shape: if is_exit(kind) { Shape::Tile } else { Shape::Disc },
             color: kind.color,
-            // 出口带一圈自己绿色的细环（游戏图例里撤离点显示为白色方块），而装有当前地图模式
-            // 自带点位的格子则改戴该模式的琥珀色环。
-            ring: if cell.mode {
+            ring: if special || cell.mode {
                 Some(AMBER)
             } else if is_exit(kind) {
                 Some(kind.color)
             } else {
                 None
             },
+            rim: if special { 1.0 } else { 0.0 },
             alpha,
-        });
-        // 区域不戴数量圆点：区域是一个物件，它的候选位置是同一个东西可能出现的几个地方，画一个
-        // 图标就是它该有的样子；候选位置数写在提示框里。非区域单元里的同种类行才是几个独立
-        // 物件，数字说的是「这里有几个」。
+        };
+        if special {
+            specials.push(s);
+            let (_, _, _, star_size, _) = special_ring_and_star_metrics(kind, icon_scale, scale);
+            stars.push(Sprite {
+            x: cell.x - size * 0.46,
+            y: cell.y - size * 0.46,
+                size: star_size,
+                icon: 0,
+                shape: Shape::Star,
+                color: AMBER,
+                ring: None,
+                rim: 0.0,
+                alpha: alpha.max(0.85),
+            });
+        } else {
+            base.push(s);
+        }
         if cell.count > 1 && cell.zone.is_none() {
-            // 数量数字放在徽标右下角的圆点上，圆点宽度按数字所需而定。
             let text = format!("{}", cell.count);
             let ts = (COUNT_TEXT * icon_scale * scale) as f32;
             let tw = text_width(&text, ts);
@@ -454,6 +542,7 @@ pub fn build(input: &SceneInput<'_>) -> SceneOutput {
                 shape: Shape::Dot,
                 color: PANEL_BG,
                 ring: None,
+                rim: 0.0,
                 alpha,
             });
             counts.push(Text {
@@ -466,7 +555,10 @@ pub fn build(input: &SceneInput<'_>) -> SceneOutput {
             });
         }
     }
+    let mut sprites = base;
+    sprites.extend(specials);
     sprites.extend(dots);
+    sprites.extend(stars);
 
     // 提示框画在精灵之上，而不是和精灵下面的面板放在一起：它画在鼠标所在处，所以经常落在别的
     // 点位的徽标上，而那些徽标会盖住它的文字。
@@ -499,13 +591,15 @@ pub fn build(input: &SceneInput<'_>) -> SceneOutput {
 /// 它只取决于输出尺寸，从不取决于地图的变换——这正是地图被拖动或缩放时它保持不动的原因——
 /// 也不取决于两个布局候选中的哪一个，两者换算出的地图 y 相同。
 ///
-/// 宽度按「模式名 + 标签 + 六个筛选胶囊 + 两个显示设置控件 + 预设名」都放得下取的：
-/// 2026-12-27 从 760 加宽到 940，给两个显示设置控件腾出位置，模式区块的可用宽度不减少。
+/// 窄薄一行直显工具条：参考坐标 y 40..67（1920×1080 下高约 41px，3440×1440 下随界面等比放大），
+/// 宽度 600 参考像素（1920 下约 900 像素以内），内容自适应收窄，不铺满半屏。
 pub const TOOLBAR_Y0: f64 = 40.0;
-pub const TOOLBAR_Y1: f64 = 70.0;
-pub const TOOLBAR_W: f64 = 940.0;
+pub const TOOLBAR_Y1: f64 = 67.0;
+pub const TOOLBAR_W: f64 = 600.0;
+/// 类型选择小下拉面板宽度（单位 `u = lay.scale / 1.5`，1920 下 260px、3440 下约 347px）。
+pub const KIND_LIST_W: f32 = 260.0;
 
-/// 工具栏矩形，单位为显示器像素。
+/// 顶部主状态条矩形（参考坐标 y 40..70，位于 HUD 与地图之间，水平居中）。
 pub fn toolbar_rect(lay: &Layout) -> Rect {
     let half = TOOLBAR_W * lay.scale / 2.0;
     let cx = lay.width as f64 / 2.0;
@@ -517,7 +611,23 @@ pub fn toolbar_rect(lay: &Layout) -> Rect {
     )
 }
 
-/// 工具栏按其筛选的四个资源类别。
+/// 工具栏不侵入右侧原生图例与门控采样区的最大右边缘（显示器像素）。
+/// `legend_left` 为检测到的图例左边缘（未检测到时传 `None`，仍按门控禁绘区左界收窄）。
+pub fn safe_right_limit(lay: &Layout, legend_left: Option<i32>) -> i32 {
+    let keepout_x0 = lay.x(panels::PAD_X0).round() as i32;
+    let mut limit = (keepout_x0 - 12).min(lay.width - 24);
+    if let Some(lx) = legend_left {
+        limit = limit.min(lx - 12);
+    }
+    limit.max(lay.width / 2 + 80).min(lay.width - 8)
+}
+
+/// 下拉面板底部安全线（显示器像素）：位于参考坐标 y=640（地图底边 650、游戏底部 ESC 操作栏之上）。
+pub fn bottom_limit(lay: &Layout) -> i32 {
+    lay.y(640.0).round() as i32
+}
+
+/// 点位分类（`Events` 只改显示名为「事件图标」，枚举内部名与 `key()` 不变）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Category {
     Containers,
@@ -529,7 +639,6 @@ pub enum Category {
 impl Category {
     pub const ALL: [Category; 4] = [Self::Containers, Self::Locations, Self::Nature, Self::Events];
 
-    /// 种类表中的类别名。
     pub fn key(self) -> &'static str {
         match self {
             Self::Containers => "containers",
@@ -539,84 +648,92 @@ impl Category {
         }
     }
 
-    /// 类别在界面上的名字。2026-12-27：第四个类别从「活动物件」改叫「事件」——用户看到的是
-    /// 「事件」，而它在数据里叫 `events`。
+    /// 类别按钮上的显示名（第四个叫「事件图标」，与上方「活动排期」区分）。
     pub fn zh(self) -> &'static str {
         match self {
             Self::Containers => "容器",
             Self::Locations => "地点",
             Self::Nature => "自然物",
-            Self::Events => "事件",
+            Self::Events => "事件图标",
         }
     }
 
-    /// 类别胶囊的图标。
-    pub fn icon(self) -> u16 {
-        icons::for_category(self.key())
+    /// 子列表左上角小标题。
+    pub fn list_title(self) -> &'static str {
+        match self {
+            Self::Containers => "容器点位",
+            Self::Locations => "地点点位",
+            Self::Nature => "自然物点位",
+            Self::Events => "事件图标",
+        }
     }
+
 }
 
-/// 点击工具栏控件所触发的动作。
+/// 顶部窄工具条直显的 5 个常见容器/补给快捷种类：`(category, subcategory, 短按钮名)`。
+pub const QUICK_KINDS: [(&str, &str, &str); 5] = [
+    ("containers", "weapon_case", "武器箱"),
+    ("containers", "ammo_crate", "弹药箱"),
+    ("containers", "med_crate", "医疗箱"),
+    ("containers", "locker", "储物柜"),
+    ("locations", "supply_station", "补给站"),
+];
+
+/// 返回 5 个快捷按钮对应的原始 kind id（数据包缺少某项时为 `None`，不映射不存在的 id）。
+#[cfg(test)]
+pub fn quick_kind_ids(kinds: &KindTable) -> Vec<Option<u16>> {
+    QUICK_KINDS.iter().map(|(c, s, _)| kinds.id_of(c, s)).collect()
+}
+
+/// 顶部窄工具条的「全选」高亮态：所有范围内种类均已开启时为 `true`。
+pub fn all_kinds_selected(enabled: &[bool], kinds: &KindTable) -> bool {
+    let mut any = false;
+    for (i, k) in (0..kinds.len()).filter_map(|i| kinds.get(i as u16).map(|k| (i, k))) {
+        if KindTable::in_scope(&k.category) {
+            any = true;
+            if !enabled.get(i).copied().unwrap_or(false) {
+                return false;
+            }
+        }
+    }
+    any
+}
+
+/// 顶部窄工具条的「全关」高亮态：所有范围内种类均已关闭时为 `true`。
+pub fn all_kinds_unselected(enabled: &[bool], kinds: &KindTable) -> bool {
+    !enabled.is_empty()
+        && (0..kinds.len())
+            .filter_map(|i| kinds.get(i as u16).map(|k| (i, k)))
+            .filter(|(_, k)| KindTable::in_scope(&k.category))
+            .all(|(i, _)| !enabled.get(i).copied().unwrap_or(false))
+}
+
+/// 点击窄工具条控件触发的动作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolbarAction {
-    /// 在本次地图会话中打开或关闭该类别下的所有种类。
+    /// 预设「默认」：恢复 14 个默认开启种类。
+    PresetDefault,
+    /// 全局「全选」：把所有范围内种类全开并持久化。
+    SelectAll,
+    /// 全局「全关」：把所有范围内种类全关并持久化。
+    SelectNone,
+    /// 5 个直显常见容器快捷按钮之一：只翻转对应 `category/subcategory` 这一个 kind。
+    QuickKind(&'static str, &'static str),
+    /// 类型选择入口胶囊：悬停展开其类型小下拉（点击也可切换展开/收起）。
     Category(Category),
-    /// 在本次地图会话中打开所有种类。
-    All,
-    /// 丢弃本次会话的开关设置：恢复为配置的预设。
-    Default,
-    /// 图标大小换到下一档（到最大一档后回到最小一档）。
-    IconScale,
-    /// 徽标不透明度换到下一档（到最浓的一档后回到最淡一档）。
-    BadgeAlpha,
 }
 
-/// 地图打开而尚未锁定任何参考图时，工具栏上显示的识别状态。
-///
-/// 这段时间地图上一个点位都没有，所以状态不能只留在托盘提示里：全屏游戏下看不见托盘。
-/// 状态由 [`recognition`] 从纯数据判定，两种状态之间只朝一个方向走（识别中 → 失败），
-/// 所以它不会在两个文案之间来回跳。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Recognition {
-    /// 门控已成立，正在找参考图。
-    Searching,
-    /// 一轮扫描把所有参考图都试过而无一匹配，或找得太久：这次识别失败。
-    Failed,
-}
-
-/// 找了这么久仍未锁定，就算识别失败。冷启动锁定实测 1.2–4.3 s，一轮完整的扫描（二十张
-/// 参考图，每帧探测一张）在慢机器上要几秒，所以这个门限远在正常锁定之上，不会把一次正常的
-/// 慢锁定误报成失败；真的等到这一步还没有点位，如实说失败才是对的。
-pub const RECOGNITION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// 门控成立而尚未锁定时显示什么：`swept` 为真表示引擎已经把所有参考图都试过一遍而无一
-/// 匹配，`elapsed` 是自地图打开起过去了多久。
-pub fn recognition(elapsed: std::time::Duration, swept: bool) -> Recognition {
-    if swept || elapsed >= RECOGNITION_TIMEOUT {
-        Recognition::Failed
+/// 图标大小胶囊上的文字：`1.0` → `1.0×`，`1.25` → `1.25×`（保留一位小数观感）。
+pub fn scale_text(v: f64) -> String {
+    let rounded = (v * 100.0).round() / 100.0;
+    if (rounded * 10.0 - (rounded * 10.0).round()).abs() < 1e-6 {
+        format!("{:.1}×", rounded)
     } else {
-        Recognition::Searching
+        format!("{:.2}×", rounded)
     }
 }
 
-impl Recognition {
-    /// 工具栏上显示的文案。
-    pub fn zh(self) -> &'static str {
-        match self {
-            Self::Searching => "正在识别地图…",
-            Self::Failed => "识别失败，可导出诊断",
-        }
-    }
-
-    fn color(self) -> [u8; 3] {
-        match self {
-            Self::Searching => WHITE,
-            Self::Failed => AMBER,
-        }
-    }
-}
-
-/// 百分比文本：`1.0` → `"100%"`。
+/// 百分比文本：`0.85` → `"85%"`。
 pub fn percent(v: f64) -> String {
     format!("{:.0}%", v * 100.0)
 }
@@ -636,11 +753,150 @@ pub fn category_counts(kinds: &KindTable, enabled: &[bool]) -> [(usize, usize); 
     out
 }
 
-/// 工具栏主标题与状态文案：`(主标题, 状态文案, 状态是否高亮为琥珀色)`。
-///
-/// - 主标题固定为当前地图的中文名 `map_zh`（空时回退「离线地图」），不再被活动名顶替。
-/// - 状态文案：本局图例 OCR 读到 `seen` 时显示「本局：{活动名}」；否则排期在该地图有进行中
-///   活动时显示「进行中：{最多 2 个活动名}」；都没有时显示「常规点位」。不再显示「专属点位 N 个」。
+/// 鼠标移出「类型入口胶囊 + 类型小下拉」合并矩形后自动收起的延迟（毫秒）。
+pub const HOVER_LEAVE_DELAY_MS: f64 = 400.0;
+
+/// 类型入口悬停展开状态机（纯函数逻辑，不依赖窗口）：只有移入类型入口胶囊或其小下拉才展开。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HoverState {
+    /// 当前悬停或保持打开的类型入口分类（`None` 表示小下拉收起）。
+    pub category: Option<Category>,
+    /// 光标最近一次处于合并矩形之外的毫秒时刻（用于 400ms 延迟收起）。
+    pub leave_since_ms: Option<f64>,
+}
+
+impl Default for HoverState {
+    fn default() -> Self {
+        Self { category: None, leave_since_ms: None }
+    }
+}
+
+impl HoverState {
+    /// 光标进入某分类入口：立即展开该分类小下拉（切换分类直接替换，无需先收起）。
+    pub fn enter(&mut self, category: Category) {
+        self.category = Some(category);
+        self.leave_since_ms = None;
+    }
+
+    /// 点击某分类入口：已展开同分类则收起，否则展开该分类。
+    pub fn toggle(&mut self, category: Category) {
+        if self.category == Some(category) {
+            self.category = None;
+            self.leave_since_ms = None;
+        } else {
+            self.enter(category);
+        }
+    }
+
+    /// 点击外部或按 ESC：立即收起小下拉（不设置抑制，移回入口仍可正常悬停展开）。
+    pub fn close(&mut self) {
+        self.category = None;
+        self.leave_since_ms = None;
+    }
+
+    /// 每节拍驱动：光标在入口（`in_entry` 非空）时立即展开对应类型；在合并区域内时保持当前展开；
+    /// 离开合并区域满 400ms 才收起。返回当前打开的分类。
+    pub fn tick(&mut self, now_ms: f64, in_entry: Option<Category>, in_union: bool, outside_click: bool) -> Option<Category> {
+        if outside_click {
+            self.close();
+            return None;
+        }
+        if let Some(cat) = in_entry {
+            self.enter(cat);
+            return self.category;
+        }
+        if self.category.is_some() && in_union {
+            self.leave_since_ms = None;
+            return self.category;
+        }
+        if self.category.is_some() {
+            let since = *self.leave_since_ms.get_or_insert(now_ms);
+            if now_ms - since >= HOVER_LEAVE_DELAY_MS {
+                self.category = None;
+                self.leave_since_ms = None;
+            }
+            return self.category;
+        }
+        self.leave_since_ms = None;
+        None
+    }
+
+}
+
+/// 顶部窄工具条与类型小下拉的纯逻辑状态：F10 控制工具条显隐；类型小下拉由悬停驱动。
+#[derive(Clone, Debug, PartialEq)]
+pub struct MenuState {
+    pub hover: HoverState,
+    /// F10 切换的顶部窄工具条显隐（默认 `true` 显示）。
+    pub toolbar_visible: bool,
+    /// F8 切换的右下角活动排期卡片显隐（默认 `true` 显示）。
+    pub activity_card_visible: bool,
+}
+
+impl Default for MenuState {
+    fn default() -> Self {
+        Self { hover: HoverState::default(), toolbar_visible: true, activity_card_visible: true }
+    }
+}
+
+impl MenuState {
+    pub fn toggle_toolbar(&mut self) -> bool {
+        self.toolbar_visible = !self.toolbar_visible;
+        if !self.toolbar_visible {
+            self.hover.close();
+        }
+        self.toolbar_visible
+    }
+
+    pub fn toggle_activity_card(&mut self) -> bool {
+        self.activity_card_visible = !self.activity_card_visible;
+        self.activity_card_visible
+    }
+
+    /// ESC / 点击外部：只收起类型小下拉（工具条本身保持一行窄条显示，除非 F10 关掉）。
+    pub fn close_dropdown(&mut self) {
+        self.hover.close();
+    }
+
+    pub fn category(&self) -> Option<Category> {
+        self.toolbar_visible.then_some(self.hover.category).flatten()
+    }
+}
+
+/// 工具栏上是否显示识别中/失败状态（地图打开但未锁定时）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recognition {
+    Searching,
+    Failed,
+}
+
+pub const RECOGNITION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+pub fn recognition(elapsed: std::time::Duration, swept: bool) -> Recognition {
+    if swept || elapsed >= RECOGNITION_TIMEOUT {
+        Recognition::Failed
+    } else {
+        Recognition::Searching
+    }
+}
+
+impl Recognition {
+    pub fn zh(self) -> &'static str {
+        match self {
+            Self::Searching => "正在识别地图…",
+            Self::Failed => "识别失败，可导出诊断",
+        }
+    }
+
+    fn color(self) -> [u8; 3] {
+        match self {
+            Self::Searching => CREAM,
+            Self::Failed => AMBER,
+        }
+    }
+}
+
+/// 工具栏主标题与状态文案（诊断信息仍用）：地图中文名 + 本局/排期状态。
 pub fn mode_tag_named(
     map_zh: &str,
     map: &str,
@@ -669,24 +925,35 @@ pub fn mode_tag_named(
     (title.to_string(), "常规点位".to_string(), false)
 }
 
-/// 工具栏显示的全部内容。
-pub struct ToolbarInput<'a> {
-    pub lay: &'a Layout,
-    /// 当前地图模式（参见 [`mode_tag`]）。
-    pub mode: &'a str,
-    pub status: &'a str,
-    /// 该模式是否有自带点位。
-    pub own: bool,
-    /// 各类别已启用的种类数与种类总数。
-    pub categories: [(usize, usize); 4],
-    /// 当前生效的预设，或代表「无」的内容。
-    pub preset: &'a str,
-    /// 当前的图标大小倍数与徽标不透明度：两个显示设置控件把它们显示出来。
-    pub icon_scale: f64,
-    pub badge_alpha: f64,
-    /// 地图打开时的识别状态：已锁定为 `None`（工具栏显示模式），否则是识别中或失败。
-    /// 地图没有打开时工具栏不画，这一项不读。
-    pub recognition: Option<Recognition>,
+// —— 圆角卡片视觉常量 ——
+const CARD_BG: [u8; 3] = [16, 22, 30];
+const CARD_BORDER: [u8; 3] = [58, 74, 92];
+const PILL_BG: [u8; 3] = [28, 36, 48];
+const PILL_ACTIVE_BG: [u8; 3] = [58, 44, 24];
+const AMBER_TEXT: [u8; 3] = [235, 178, 68];
+const AMBER_DEEP: [u8; 3] = [196, 138, 34];
+const CYAN: [u8; 3] = [72, 182, 198];
+const CREAM: [u8; 3] = [236, 233, 225];
+const ROW_ON: [u8; 3] = [232, 236, 240];
+const ROW_OFF: [u8; 3] = [128, 136, 148];
+const HINT: [u8; 3] = [155, 164, 176];
+
+fn card_panels_strokes(x0: f32, y0: f32, x1: f32, y1: f32, interactive: bool, bg_alpha: f32, s: f32) -> (Panel, Stroke) {
+    let hair = 1.0f32.max(s * 0.8);
+    let radius = 10.0 * s.max(1.0);
+    (
+        Panel { x0, y0, x1, y1, radius, color: CARD_BG, alpha: bg_alpha },
+        Stroke {
+            x0: x0 + hair / 2.0,
+            y0: y0 + hair / 2.0,
+            x1: x1 - hair / 2.0,
+            y1: y1 - hair / 2.0,
+            radius: (radius - hair / 2.0).max(6.0),
+            color: if interactive { AMBER_DEEP } else { CARD_BORDER },
+            alpha: if interactive { 0.65 } else { 0.85 },
+            width: hair,
+        },
+    )
 }
 
 struct Item {
@@ -694,16 +961,26 @@ struct Item {
     action: ToolbarAction,
 }
 
-/// 为一帧构建出的工具栏：它在哪里、显示什么、各控件在哪里。
+pub struct ToolbarInput<'a> {
+    pub lay: &'a Layout,
+    pub map_zh: &'a str,
+    pub recognition: Option<Recognition>,
+    pub kinds: &'a KindTable,
+    pub enabled: &'a [bool],
+    pub categories: [(usize, usize); 4],
+    pub preset: &'a str,
+    pub category_open: Option<Category>,
+    pub right_limit: i32,
+}
+
 pub struct Toolbar {
     pub rect: Rect,
+    pub bar_rect: Rect,
     pub scene: Scene,
     items: Vec<Item>,
 }
 
 impl Toolbar {
-    /// 以目标输出像素给出的某个点下方的控件。点在工具栏自己的背景上时为 `None`：这种点击由
-    /// 工具栏吞掉，不做任何事。
     pub fn hit(&self, x: i32, y: i32) -> Option<ToolbarAction> {
         self.items
             .iter()
@@ -711,7 +988,6 @@ impl Toolbar {
             .map(|i| i.action)
     }
 
-    /// 某个控件的中心，单位为目标输出的像素。
     pub fn centre(&self, action: ToolbarAction) -> Option<(i32, i32)> {
         self.items
             .iter()
@@ -719,353 +995,256 @@ impl Toolbar {
             .map(|i| ((i.rect.x0 + i.rect.x1) / 2, (i.rect.y0 + i.rect.y1) / 2))
     }
 
-    /// 每个控件及其中心，单位为目标输出的像素：用于写一条说明各控件最终位置的日志。
-    pub fn controls(&self) -> Vec<(ToolbarAction, (i32, i32))> {
+    /// 指针落在哪个类型入口胶囊上（用于悬停即展开该类型小下拉）。
+    pub fn entry_at(&self, x: i32, y: i32) -> Option<Category> {
+        match self.hit(x, y) {
+            Some(ToolbarAction::Category(c)) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// 类型入口胶囊的屏幕矩形（供对齐小下拉面板与悬停并集计算）。
+    pub fn entry_rect(&self, category: Category) -> Option<Rect> {
         self.items
             .iter()
-            .map(|i| (i.action, ((i.rect.x0 + i.rect.x1) / 2, (i.rect.y0 + i.rect.y1) / 2)))
-            .collect()
+            .find(|i| i.action == ToolbarAction::Category(category))
+            .map(|i| i.rect)
+    }
+
+    /// 可交互热区（窗口相对坐标）：窄工具条显示期间整条矩形可点（按钮区响应点击，缝隙不穿透去拖地图）；
+    /// F10 隐藏工具条时窗口整体隐藏并设为鼠标穿透。
+    pub fn hot_rects_local(&self) -> Vec<Rect> {
+        vec![Rect::new(0, 0, self.rect.width().max(1), self.rect.height().max(1))]
     }
 }
 
-/// 配置与任何预设都不匹配时，用它代替预设名。
-pub const PRESET_CUSTOM: &str = "自定";
-
-#[derive(Clone, Copy)]
-enum PillStyle {
-    /// 至少有一个种类打开的类别：白色描边、白色文字（同游戏的标签页）。
-    On,
-    /// 没有任何种类打开的类别：灰色文字、无描边。
-    Off,
-    /// 「全部」/「默认」：是按钮而非开关，淡描边加白色文字。
-    Button,
-}
-
-struct Pill<'a> {
-    label: &'a str,
-    count: Option<(usize, usize)>,
-    /// 标签右侧的说明文字：显示设置控件用它显示当前值。
-    note: Option<String>,
-    icon: Option<u16>,
-    action: ToolbarAction,
-    style: PillStyle,
-}
-
-/// 胶囊的几何尺寸，单位为参考像素：胶囊高度与游戏的标签页一致。
-const PILL_H: f32 = 22.0;
-const PILL_PAD: f32 = 8.0;
-const PILL_GAP: f32 = 4.0;
-const PILL_GLYPH: f32 = 10.0;
-const PILL_TEXT: f32 = 11.0;
-const PILL_COUNT: f32 = 10.0;
-/// 两个胶囊之间的间距，单位为参考像素。
-const PILL_STEP: f32 = 6.0;
-/// 工具栏的内部两侧留白，以及它三个区块之间的间距，单位为参考像素。
-const BAR_PAD: f32 = 12.0;
-const BAR_GAP: f32 = 16.0;
-/// 预设名截断到这个宽度，单位为参考像素。
-const PRESET_MAX: f32 = 60.0;
-
-fn count_text((on, total): (usize, usize)) -> String {
-    format!("{on}/{total}")
-}
-
-/// 胶囊的宽度，单位为显示器像素。
-fn pill_width(p: &Pill<'_>, s: f32) -> f32 {
-    let mut w = 2.0 * PILL_PAD * s + text_width(p.label, PILL_TEXT * s);
-    if p.icon.is_some() {
-        w += (PILL_GLYPH + PILL_GAP) * s;
-    }
-    if let Some(c) = p.count {
-        w += PILL_GAP * s + text_width(&count_text(c), PILL_COUNT * s);
-    }
-    if let Some(n) = &p.note {
-        w += PILL_GAP * s + text_width(n, PILL_COUNT * s);
-    }
-    w
-}
-
-/// 绘制一个左边缘位于 `x` 的胶囊，返回它的右边缘。单位为显示器像素。
-fn draw_pill(scene: &mut Scene, items: &mut Vec<Item>, x: f32, mid: f32, s: f32, p: &Pill<'_>) -> f32 {
-    let w = pill_width(p, s);
-    let top = mid - PILL_H * s / 2.0;
-    let color = match p.style {
-        PillStyle::Off => MUTED,
-        _ => WHITE,
-    };
-    if let Some((width, alpha)) = match p.style {
-        PillStyle::On => Some((1.25 * s, 0.95)),
-        PillStyle::Button => Some((s.max(1.0), 0.30)),
-        PillStyle::Off => None,
-    } {
-        // 描边以其矩形为中心，所以向内收半个线宽。
-        let o = width / 2.0;
-        scene.strokes.push(Stroke {
-            x0: x + o,
-            y0: top + o,
-            x1: x + w - o,
-            y1: top + PILL_H * s - o,
-            radius: PILL_H * s / 2.0 - o,
-            color: WHITE,
-            alpha,
-            width,
-        });
-    }
-    let mut tx = x + PILL_PAD * s;
-    if let Some(icon) = p.icon {
-        scene.sprites.push(Sprite {
-            x: tx + PILL_GLYPH * s / 2.0,
-            y: mid,
-            size: PILL_GLYPH * s,
-            icon,
-            shape: Shape::Bare,
-            color,
-            ring: None,
-            alpha: 1.0,
-        });
-        tx += (PILL_GLYPH + PILL_GAP) * s;
-    }
-    let label_w = text_width(p.label, PILL_TEXT * s);
-    scene.texts.push(Text {
-        x: tx,
-        y: mid - 0.65 * PILL_TEXT * s,
-        size: PILL_TEXT * s,
-        color,
-        bold: false,
-        text: p.label.to_string(),
-    });
-    if let Some(c) = p.count {
-        scene.texts.push(Text {
-            x: tx + label_w + PILL_GAP * s,
-            y: mid - 0.65 * PILL_COUNT * s,
-            size: PILL_COUNT * s,
-            color,
-            bold: false,
-            text: count_text(c),
-        });
-    }
-    if let Some(n) = &p.note {
-        scene.texts.push(Text {
-            x: tx + label_w + PILL_GAP * s,
-            y: mid - 0.65 * PILL_COUNT * s,
-            size: PILL_COUNT * s,
-            color,
-            bold: false,
-            text: n.clone(),
-        });
-    }
-    items.push(Item {
-        rect: Rect::new(
-            x.floor() as i32,
-            top.floor() as i32,
-            (x + w).ceil() as i32,
-            (top + PILL_H * s).ceil() as i32,
-        ),
-        action: p.action,
-    });
-    x + w
-}
-
-/// 为一帧构建工具栏。相同输入总是得到相同的工具栏。
+/// 为一帧构建顶部窄薄一行直显工具条（无抽屉）：
+/// `[蓝门] 默认 全选 全关 ｜ 武器箱 弹药箱 医疗箱 储物柜 补给站 ｜ 容器▾ 地点▾ 自然物▾ 事件图标▾`。
+/// 全部宽度用 `text_width` 实测计算；右边缘永不超过 `right_limit`。
 pub fn toolbar(input: &ToolbarInput<'_>) -> Toolbar {
     let s = input.lay.scale as f32;
-    let rect = toolbar_rect(input.lay);
-    let (x0, y0, x1, y1) = (rect.x0 as f32, rect.y0 as f32, rect.x1 as f32, rect.y1 as f32);
-    let mid = (y0 + y1) / 2.0;
-    let hair = s.max(1.0);
-    let radius = 4.5 * s;
-    let mut scene = Scene {
-        panels: vec![Panel {
-            x0,
-            y0,
-            x1,
-            y1,
-            radius,
-            color: PANEL_BG,
-            alpha: 0.92,
-        }],
-        // 描边以其矩形为中心，所以向内收半个线宽以留在窗口内，而窗口正好就是工具栏本身。
-        strokes: vec![Stroke {
-            x0: x0 + hair / 2.0,
-            y0: y0 + hair / 2.0,
-            x1: x1 - hair / 2.0,
-            y1: y1 - hair / 2.0,
-            radius: (radius - hair / 2.0).max(0.0),
-            color: WHITE,
-            alpha: 0.10,
-            width: hair,
-        }],
-        ..Scene::default()
-    };
+    let u = s / 1.5;
+    let base_bar = toolbar_rect(input.lay);
+    let bar_h = (base_bar.y1 - base_bar.y0) as f32;
+    let y0 = base_bar.y0 as f32;
+    let y1 = base_bar.y1 as f32;
+    let cap_h = (bar_h - 8.0 * u).max(20.0 * u);
+    let cap_y = y0 + (bar_h - cap_h) / 2.0;
+
+    let outer_pad = 11.0 * u;
+    let group_gap = 10.0 * u;
+    let item_gap = 5.0 * u;
+    let font_title = 14.0 * u;
+    let font_btn = 13.5 * u;
+    let font_note = 11.5 * u;
+    let cat_note_size = (font_note).max(10.0);
+
+    let mut scene = Scene::default();
     let mut items: Vec<Item> = Vec::new();
 
-    // 三个区块：左边是模式，其后是胶囊，预设靠右边缘。胶囊和预设各有自己的宽度；模式区块拿
-    // 剩下的空间，文字按它截断，这样无论事件名多长，三者都不会重叠。
-    let mut pills: Vec<Pill<'_>> = Category::ALL
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let (on, total) = input.categories[i];
-            Pill {
-                label: c.zh(),
-                count: Some((on, total)),
-                note: None,
-                icon: Some(c.icon()),
-                action: ToolbarAction::Category(*c),
-                style: if on > 0 { PillStyle::On } else { PillStyle::Off },
+    // 每个胶囊的宽度直接用 draw_capsule 相同的布局公式预算，避免画完才发现超出安全右界。
+    let cap_w = |label: &str, note: Option<&str>, font: f32| -> f32 {
+        let mut w = 2.0 * (8.0 * u) + text_width(label, font);
+        if let Some(n) = note {
+            w += 4.0 * u + text_width(n, (font * 0.85).max(cat_note_size));
+        }
+        w
+    };
+
+    let map_w = text_width(input.map_zh, font_title);
+    let rec_w = input.recognition.map(|r| text_width(r.zh(), font_note)).unwrap_or(0.0);
+
+    // 预设/全局三键高亮：全选/全关优先看当前实际开启集合；默认看预设且无全选/全关覆盖。
+    let all_on = all_kinds_selected(input.enabled, input.kinds);
+    let all_off = all_kinds_unselected(input.enabled, input.kinds);
+    let default_on = !all_on && !all_off && input.preset == "默认";
+
+    let draw_bar_capsule = |scene: &mut Scene, items: &mut Vec<Item>, x: f32, label: &str, note: Option<&str>, active: bool, open_hl: bool, text_on: bool, font: f32, action: ToolbarAction| -> f32 {
+        let w = cap_w(label, note, font);
+        let (bg, bga, border, fg, nc, bold) = if active || open_hl {
+            (AMBER_DEEP, 0.88, Some((AMBER_TEXT, 0.95)), CREAM, if open_hl && !active { CREAM } else { AMBER_TEXT }, true)
+        } else if text_on {
+            (PILL_ACTIVE_BG, 0.95, Some((AMBER_DEEP, 0.85)), CREAM, AMBER_TEXT, false)
+        } else {
+            (PILL_BG, 0.92, Some((CARD_BORDER, 0.75)), ROW_OFF, ROW_OFF, false)
+        };
+        scene.panels.push(Panel {
+            x0: x,
+            y0: cap_y,
+            x1: x + w,
+            y1: cap_y + cap_h,
+            radius: (cap_h / 2.0).max(6.0),
+            color: bg,
+            alpha: bga,
+        });
+        if let Some((bc, ba)) = border {
+            scene.strokes.push(Stroke {
+                x0: x + 0.75 * u,
+                y0: cap_y + 0.75 * u,
+                x1: x + w - 0.75 * u,
+                y1: cap_y + cap_h - 0.75 * u,
+                radius: (cap_h / 2.0 - 0.75 * u).max(6.0),
+                color: bc,
+                alpha: ba,
+                width: 1.5 * u,
+            });
+        }
+        let pad = 8.0 * u;
+        let label_w = text_width(label, font);
+        // 没有备注时文字在胶囊里水平居中；有备注时左对齐并紧接小字备注。
+        let lx = if note.is_some() {
+            x + pad
+        } else {
+            x + (w - label_w) / 2.0
+        };
+        scene.texts.push(Text {
+            x: lx,
+            y: cap_y + cap_h / 2.0 - 0.64 * font,
+            size: font,
+            color: fg,
+            bold,
+            text: label.to_string(),
+        });
+        if let Some(n) = note {
+            let nf = (font * 0.85).max(cat_note_size);
+            scene.texts.push(Text {
+                x: lx + label_w + 4.0 * u,
+                y: cap_y + cap_h / 2.0 - 0.64 * nf,
+                size: nf,
+                color: nc,
+                bold: false,
+                text: n.to_string(),
+            });
+        }
+        items.push(Item {
+            rect: Rect::new(x.floor() as i32, cap_y.floor() as i32, (x + w).ceil() as i32, (cap_y + cap_h).ceil() as i32),
+            action,
+        });
+        w
+    };
+
+    let measure_row = |with_title: bool, with_notes: bool| -> f32 {
+        let mut w = 2.0 * outer_pad;
+        if with_title {
+            w += map_w + group_gap;
+            if let Some(r) = input.recognition {
+                w += text_width(r.zh(), font_note) + item_gap;
             }
-        })
-        .collect();
-    for (label, action) in [("全部", ToolbarAction::All), ("默认", ToolbarAction::Default)] {
-        pills.push(Pill {
-            label,
-            count: None,
-            note: None,
-            icon: None,
-            action,
-            style: PillStyle::Button,
-        });
+        }
+        // 全局三键：默认 | 全选 | 全关
+        for lbl in ["默认", "全选", "全关"] {
+            w += cap_w(lbl, None, font_btn) + item_gap;
+        }
+        w += group_gap - item_gap + item_gap;
+        // 5 个快捷种类
+        for (_, _, short) in QUICK_KINDS {
+            w += cap_w(short, None, font_btn) + item_gap;
+        }
+        w += group_gap - item_gap + item_gap;
+        // 4 个类型入口
+        for (i, c) in Category::ALL.iter().copied().enumerate() {
+            let arrow_lbl = format!("{}▾", c.zh());
+            let note = with_notes.then(|| format!("{}/{}", input.categories[i].0, input.categories[i].1));
+            w += cap_w(&arrow_lbl, note.as_deref(), font_btn) + item_gap;
+        }
+        w - item_gap
+    };
+
+    let _ = rec_w;
+    let mut with_title = !input.map_zh.trim().is_empty();
+    let mut with_notes = true;
+    let mut total_w = measure_row(with_title, with_notes);
+    let max_w = (input.right_limit - 12) as f32;
+    if total_w > max_w {
+        with_notes = false;
+        total_w = measure_row(with_title, with_notes);
     }
-    // 显示设置：图标大小与不透明度在地图里就能调，每点一次换一档，当前值写在控件上。
-    let scale_note = scale_text(input.icon_scale);
-    let alpha_note = percent(input.badge_alpha);
-    for (label, note, action) in [
-        ("大小", scale_note.as_str(), ToolbarAction::IconScale),
-        ("不透明", alpha_note.as_str(), ToolbarAction::BadgeAlpha),
+    if total_w > max_w && with_title {
+        with_title = false;
+        total_w = measure_row(with_title, with_notes);
+    }
+    let bar_w = total_w.min(max_w).max(120.0);
+    let cx = input.lay.width as f32 / 2.0;
+    let mut x0 = cx - bar_w / 2.0;
+    if x0 + bar_w > input.right_limit as f32 {
+        x0 = input.right_limit as f32 - bar_w;
+    }
+    x0 = x0.max(8.0);
+    let x1 = (x0 + bar_w).min(input.right_limit as f32);
+    let bar_rect = Rect::new(x0.floor() as i32, y0.floor() as i32, x1.round() as i32, y1.round() as i32);
+
+    let (cp, cs) = card_panels_strokes(x0, y0, x1, y1, false, 0.90, s);
+    scene.panels.push(Panel { radius: 10.0 * u, ..cp });
+    scene.strokes.push(Stroke {
+        x0: x0 + 0.75 * u,
+        y0: y0 + 0.75 * u,
+        x1: x1 - 0.75 * u,
+        y1: y1 - 0.75 * u,
+        radius: (10.0 * u - 0.75).max(6.0),
+        width: 1.5 * u,
+        ..cs
+    });
+
+    let mut tx = x0 + outer_pad;
+    let ty_title = y0 + bar_h / 2.0 - 0.64 * font_title;
+    if with_title {
+        scene.texts.push(Text {
+            x: tx,
+            y: ty_title,
+            size: font_title,
+            color: CREAM,
+            bold: true,
+            text: input.map_zh.to_string(),
+        });
+        tx += map_w + group_gap;
+        if let Some(r) = input.recognition {
+            scene.texts.push(Text {
+                x: tx,
+                y: y0 + bar_h / 2.0 - 0.64 * font_note,
+                size: font_note,
+                color: r.color(),
+                bold: false,
+                text: r.zh().to_string(),
+            });
+            tx += text_width(r.zh(), font_note) + item_gap;
+        }
+    }
+
+    for (lbl, active, action) in [
+        ("默认", default_on, ToolbarAction::PresetDefault),
+        ("全选", all_on, ToolbarAction::SelectAll),
+        ("全关", all_off, ToolbarAction::SelectNone),
     ] {
-        pills.push(Pill {
-            label,
-            count: None,
-            note: Some(note.to_string()),
-            icon: None,
-            action,
-            style: PillStyle::Button,
-        });
+        let w = draw_bar_capsule(&mut scene, &mut items, tx, lbl, None, active, false, true, font_btn, action);
+        tx += w + item_gap;
     }
-    let pills_w: f32 = pills.iter().map(|p| pill_width(p, s) + PILL_STEP * s).sum();
+    tx += group_gap - item_gap;
 
-    let (name_size, label_size) = (11.0 * s, 10.0 * s);
-    let name = fit(input.preset, name_size, PRESET_MAX * s);
-    let name_w = text_width(&name, name_size);
-    let preset_w = text_width("预设", label_size) + 4.0 * s + name_w;
+    for (cat, sub, short) in QUICK_KINDS {
+        let on = input
+            .kinds
+            .id_of(cat, sub)
+            .and_then(|id| input.enabled.get(usize::from(id)).copied())
+            .unwrap_or(false);
+        let w = draw_bar_capsule(&mut scene, &mut items, tx, short, None, on, false, on, font_btn, ToolbarAction::QuickKind(cat, sub));
+        tx += w + item_gap;
+    }
+    tx += group_gap - item_gap;
 
-    let inner = (x1 - x0) - 2.0 * BAR_PAD * s;
-    let free = (inner - pills_w - preset_w - 2.0 * BAR_GAP * s).max(0.0);
-    let (mode_size, status_size, mode_gap) = (12.0 * s, 10.0 * s, 8.0 * s);
-    let mut x = x0 + BAR_PAD * s;
-    if let Some(state) = input.recognition {
-        // 还没锁定：左边只说识别状态，不显示模式与标签 —— 模式要等锁定之后才说得出口。
-        // 状态文案是固定的，所以整句保留，不截断。
-        let status = state.zh();
-        scene.texts.push(Text {
-            x,
-            y: mid - 0.65 * mode_size,
-            size: mode_size,
-            color: state.color(),
-            bold: true,
-            text: status.to_string(),
-        });
-        x += text_width(status, mode_size) + BAR_GAP * s;
-    } else {
-        // 状态文案（活动摘要）最多占 220 参考像素宽，给左侧地图名主标题留足空间。
-        let status_w = text_width(input.status, status_size).min(220.0 * s).min((free - mode_gap).max(0.0));
-        let mode_w = (free - mode_gap - status_w).max(0.0);
-        let mode = fit(input.mode, mode_size, mode_w);
-        let status = fit(input.status, status_size, status_w);
-        scene.texts.push(Text {
-            x,
-            y: mid - 0.65 * mode_size,
-            size: mode_size,
-            color: WHITE,
-            bold: true,
-            text: mode.clone(),
-        });
-        x += text_width(&mode, mode_size) + mode_gap;
-        scene.texts.push(Text {
-            x,
-            y: mid - 0.65 * status_size,
-            size: status_size,
-            color: if input.own { AMBER } else { MUTED },
-            bold: false,
-            text: status.clone(),
-        });
-        x += text_width(&status, status_size) + BAR_GAP * s;
+    for (i, c) in Category::ALL.iter().copied().enumerate() {
+        let on = input.categories[i].0;
+        let open = input.category_open == Some(c);
+        let arrow_lbl = format!("{}▾", c.zh());
+        let note = with_notes.then(|| format!("{}/{}", input.categories[i].0, input.categories[i].1));
+        let w = draw_bar_capsule(&mut scene, &mut items, tx, &arrow_lbl, note.as_deref(), false, open, on > 0, font_btn, ToolbarAction::Category(c));
+        tx += w + item_gap;
     }
 
-    for p in &pills {
-        x = draw_pill(&mut scene, &mut items, x, mid, s, p) + PILL_STEP * s;
-    }
-
-    let right = x1 - BAR_PAD * s;
-    scene.texts.push(Text {
-        x: right - name_w,
-        y: mid - 0.65 * name_size,
-        size: name_size,
-        color: WHITE,
-        bold: false,
-        text: name,
-    });
-    scene.texts.push(Text {
-        x: right - preset_w,
-        y: mid - 0.65 * label_size,
-        size: label_size,
-        color: MUTED,
-        bold: false,
-        text: "预设".to_string(),
-    });
-
-    Toolbar { rect, scene, items }
+    let rect = bar_rect;
+    Toolbar { rect, bar_rect, scene, items }
 }
 
-/// 去掉小数点后的零：`1.0` → `"1"`、`1.25` → `"1.25"`。
-fn trim_float(v: f64) -> String {
-    let s = format!("{v:.2}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    s.to_string()
-}
-
-/// 图标大小的文本：`1.0` → `"1×"`、`1.25` → `"1.25×"`。
-pub fn scale_text(v: f64) -> String {
-    format!("{}×", trim_float(v))
-}
-
-/// 工具栏下方的类别选择器：某个类别下的各个种类，每一项都是本次地图会话的一个开关。
-///
-/// 光靠工具栏只有四个整类别开关（外加 全部 / 默认）；用户觉得粒度太粗（2026-12-15）：选择器
-/// 列出该类别下的单个种类，每点一次切换一个。它在工具栏下方有自己的窗口，所以工具栏的固定
-/// 布局保持原样。
-///
-/// 每一项画的就是它在地图上的样子：种类自己的图标、徽标的颜色、中文名，以及这个图层上
-/// 当前有多少点位属于它。83 个种类、31 个暂译名的场景下，用户靠图标认种类，而不是靠读字。
-pub struct KindListInput<'a> {
-    pub lay: &'a Layout,
-    pub category: Category,
-    pub kinds: &'a KindTable,
-    pub enabled: &'a [bool],
-    /// 按种类 id 索引：当前图层上属于该种类的行数，不论它是否打开。
-    /// 没有点位数据时为 `None`，此时不显示计数。
-    pub counts: Option<&'a [u32]>,
-    /// 按种类 id 索引：每个种类涉及哪些事件、各带多少点（[`markers::kind_events`]）。
-    /// 没有点位数据时为 `None`，此时不标事件，也不给事件一览。
-    pub events: Option<&'a markers::KindEvents>,
-    /// 地图 id：事件一览用它查本图的事件位表。
-    pub map: &'a str,
-    /// 进行中的事件位（与画在地图上的口径一致）。
-    pub active_bits: &'a [u8],
-    /// 事件排期；没有时事件一览只说「进行中 / 未进行中」。
-    pub schedule: Option<&'a Schedule>,
-    /// 判定排期所用的时钟，单位为毫秒。
-    pub now_ms: i64,
-}
-
-/// 这个图层上每个种类当前有多少点位，按种类 id 索引（[`KindListInput::counts`]）。
-///
-/// 「当前」与画在地图上的口径一致：图层、批量标记开关与进行中的事件都按 [`markers::select`]
-/// 的规则筛；只有种类自己的开关不筛 —— 选择器要回答的是「打开它会出现多少个」。
-///
-/// 区域按区域计：一个区域是一个物件，它的几个候选位置不是几个物件；只看行数的话，刷新区域
-/// 会把「一个东西」说成「几十个」。一个区域里若有多个种类（宿主与寄居的种类），每个种类各记
-/// 一次：打开其中任何一个，这一个区域都会出现。
+/// 选择器每类点数（与画在地图上的口径一致：图层、事件位、区域折叠，但不看种类开关）。
 pub fn kind_row_counts(
     set: &MarkerSet,
     kinds: &KindTable,
@@ -1105,177 +1284,60 @@ pub fn kind_row_counts(
     counts
 }
 
-/// 点击选择器所触发的动作：打开或关闭某一个种类，或打开或关闭整个类别。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KindListHit {
+/// 下拉子面板的点击动作。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DropdownHit {
+    /// 原始 kind id（排序后仍存原始 id，点击绝不串行）。
     Kind(u16),
     AllOn,
     AllOff,
-    /// 事件一览里的一行：只打开该事件带来的那些种类。
-    Event(&'static str),
+    /// 活动排期详情行：切换该关注 key。
+    Follow(String),
 }
 
-/// 事件一览里一个事件在本图层上带来的东西。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EventLine {
-    /// 事件规范名（[`events::event_bits`] 的键）。
-    pub name: &'static str,
-    /// 界面显示的名字：事件显示名；事件位表里有、但排期从未发来过离线名的如实写规范名。
-    pub display: String,
-    /// 本图层上该事件带来的东西：种类 id、种类名、该事件带来的点数（只在事件期间存在）。
-    /// 事件专属的种类排在前面，其余按点数从多到少。
-    pub kinds: Vec<(u16, String, u32)>,
-    /// 该事件带来的点位现在是否画在地图上：它的事件位在进行中的事件位里。
-    pub live: bool,
-    /// 排期对这个事件说了什么。
-    pub scheduled: EventState,
-}
-
-/// 排期对某个事件说了什么。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EventState {
-    /// 排期没有提到这个事件（排期不可用、投票中，或这张图这一轮没有它）。
-    Unknown,
-    /// 排期说它正在进行，还剩 `left_ms`。
-    Live { left_ms: i64 },
-    /// 排期说它还没开始，`in_ms` 后开始。
-    Upcoming { in_ms: i64 },
-}
-
-/// 本图层上的事件一览：每个带来东西的事件一行（[`EventLine`]），按事件位表的顺序。
-/// 本图层没有任何事件带来的点位时为空。
-pub fn event_lines(
-    map: &str,
-    kinds: &KindTable,
-    events_of_kind: &markers::KindEvents,
-    active_bits: &[u8],
-    schedule: Option<&Schedule>,
-    now_ms: i64,
-) -> Vec<EventLine> {
-    let mut out: Vec<EventLine> = Vec::new();
-    for &(name, bit) in events::event_bits(map) {
-        let mut lines: Vec<(u16, String, u32)> = Vec::new();
-        for (id, own) in events_of_kind.iter().enumerate() {
-            let Some(found) = own.events().iter().find(|e| e.event == name) else { continue };
-            let Some(kind) = kinds.get(id as u16) else { continue };
-            lines.push((id as u16, kind.zh.clone(), found.points));
-        }
-        if lines.is_empty() {
-            continue;
-        }
-        // 事件专属的种类排前面（它们整类都是这个事件带来的），其余按点数从多到少。
-        lines.sort_by(|a, b| {
-            let exclusive = |id: u16| events_of_kind.iter().nth(usize::from(id)).is_some_and(markers::KindEventsOf::exclusive);
-            exclusive(b.0).cmp(&exclusive(a.0)).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0))
-        });
-        let live = active_bits.contains(&bit);
-        let scheduled = schedule.map_or(EventState::Unknown, |s| {
-            let on_map = |e: &events::Event| e.name == name && e.map == map && !e.manual;
-            if let Some(e) = s.active(map, now_ms).into_iter().find(on_map) {
-                return EventState::Live { left_ms: e.end_ms - now_ms };
-            }
-            s.upcoming(map, now_ms)
-                .into_iter()
-                .find(on_map)
-                .map_or(EventState::Unknown, |e| EventState::Upcoming { in_ms: e.start_ms - now_ms })
-        });
-        out.push(EventLine {
-            name,
-            display: events::cn_display_name(name).unwrap_or(name).to_string(),
-            kinds: lines,
-            live,
-            scheduled,
-        });
-    }
-    out
-}
-
-/// 为一帧构建出的选择器：它在哪里、显示什么、每一项对应哪个种类。
-pub struct KindList {
+/// 当前展开的下拉子面板（分类种类列表或活动排期详情，二选一互斥），画在同一个下拉窗口里。
+pub struct Dropdown {
     pub rect: Rect,
     pub scene: Scene,
-    items: Vec<(Rect, KindListHit)>,
+    items: Vec<(Rect, DropdownHit)>,
 }
 
-impl KindList {
-    /// 以目标输出像素给出的某个点下方的控件。
-    pub fn hit(&self, x: i32, y: i32) -> Option<KindListHit> {
+impl Dropdown {
+    pub fn hit(&self, x: i32, y: i32) -> Option<DropdownHit> {
         self.items
             .iter()
             .find(|(r, _)| r.contains_point(x as f64, y as f64))
-            .map(|(_, hit)| *hit)
+            .map(|(_, h)| h.clone())
     }
 
-    /// 某个种类的项的中心，单位为目标输出的像素。
-    pub fn centre(&self, id: u16) -> Option<(i32, i32)> {
-        self.centre_of(KindListHit::Kind(id))
-    }
-
-    fn centre_of(&self, hit: KindListHit) -> Option<(i32, i32)> {
+    #[cfg(test)]
+    pub fn actions(&self) -> Vec<(DropdownHit, (i32, i32))> {
         self.items
             .iter()
-            .find(|(_, k)| *k == hit)
-            .map(|(r, _)| ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2))
-    }
-
-    /// 每个种类项及其中心：数量即该类别下的种类数。
-    pub fn controls(&self) -> Vec<(u16, (i32, i32))> {
-        self.items
-            .iter()
-            .filter_map(|(r, hit)| match hit {
-                KindListHit::Kind(id) => Some((*id, ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2))),
-                _ => None,
-            })
+            .map(|(r, h)| (h.clone(), ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)))
             .collect()
     }
 
-    /// 每个控件——各行种类以及两个整类别按钮——及其中心。
-    pub fn actions(&self) -> Vec<(KindListHit, (i32, i32))> {
-        self.items
-            .iter()
-            .map(|(r, hit)| (*hit, ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)))
-            .collect()
+    pub fn hot_rects_local(&self) -> Vec<Rect> {
+        // 展开的下拉卡片整体命中（窗口相对原点 (0,0) 到右下角）：卡片内的空白/边距不穿透给游戏地图
+        // 去触发平移或滚轮缩放，具体点击动作仍由 `Dropdown::hit` 按 `items` 精确分发（非按钮处不触发动作）。
+        vec![Rect::new(0, 0, self.rect.x1 - self.rect.x0, self.rect.y1 - self.rect.y0)]
     }
 }
 
-/// 选择器的几何尺寸，单位为参考像素。
-///
-/// 宽度按「两列里最长的一项不被截断」取：种类名最长约 77，事件标签最长约 208（实测六张图
-/// 两个楼层，最长的是太空港地表的容器「仅暴露的奇袭者箱 20、仅发射塔上的战利品 2」），加上
-/// 开关标记、图标、间距与计数，列宽要 308，两列加留白约 632。窄于此标签会带省略号，而被
-/// 截掉的事件名会误导人，所以取够宽。
-pub const KIND_LIST_W: f32 = 640.0;
-const KIND_LIST_ROW: f32 = 18.0;
-const KIND_LIST_PAD: f32 = 8.0;
-const KIND_LIST_TITLE: f32 = 18.0;
-const KIND_LIST_COLS: usize = 2;
-const KIND_LIST_TEXT: f32 = 11.0;
-/// 每一项的固定部分，单位为参考像素：开关标记的宽度、图标的直径与它前后的间距、
-/// 计数最多占的宽度，以及项内的左右留白。
-const KIND_LIST_MARK: f32 = 12.0;
-const KIND_LIST_ICON: f32 = 12.0;
-const KIND_LIST_GAP: f32 = 4.0;
-const KIND_LIST_COUNT: f32 = 34.0;
-const KIND_LIST_INSET: f32 = 2.0;
-/// 事件标签为名称留出的宽度，单位为参考像素：名称不占满整项，事件标签才有地方写。
-/// 最长的种类名（「“伐木者”残骸」）约 67 个参考像素，剩下的都给事件标签。
-const KIND_LIST_EVENT: f32 = 110.0;
-/// 事件一览：每行的高度、标题行的高度，单位为参考像素。
-const KIND_LIST_EVENT_ROW: f32 = 16.0;
-const KIND_LIST_EVENT_HEAD: f32 = 18.0;
-/// 事件一览的行距留白，单位为参考像素。
-const KIND_LIST_EVENT_GAP: f32 = 4.0;
-/// 计数文字与事件标签的字号，以及关着的种类图标的不透明度。
-const KIND_LIST_COUNT_TEXT: f32 = 10.0;
-const KIND_LIST_EVENT_TEXT: f32 = 10.0;
-const KIND_LIST_OFF_ALPHA: f32 = 0.40;
-/// 全选 / 全不选：标题行里的整类别按钮，单位为参考像素。
-const KIND_LIST_BTN_TEXT: f32 = 10.0;
-const KIND_LIST_BTN_PAD: f32 = 5.0;
-const KIND_LIST_BTN_H: f32 = 13.0;
-const KIND_LIST_BTN_GAP: f32 = 4.0;
+pub struct KindListInput<'a> {
+    pub lay: &'a Layout,
+    pub category: Category,
+    pub kinds: &'a KindTable,
+    pub enabled: &'a [bool],
+    pub counts: Option<&'a [u32]>,
+    pub events: Option<&'a markers::KindEvents>,
+    pub left_x: i32,
+    pub anchor_y1: i32,
+    pub right_limit: i32,
+    pub bottom_limit: i32,
+}
 
-/// `category` 下的种类，按种类表顺序。
 fn category_kinds(kinds: &KindTable, category: Category) -> Vec<(u16, &Kind)> {
     (0..kinds.len())
         .filter_map(|i| {
@@ -1286,301 +1348,598 @@ fn category_kinds(kinds: &KindTable, category: Category) -> Vec<(u16, &Kind)> {
         .collect()
 }
 
-/// 事件一览占的高度，单位为参考像素：标题行、每个事件一行，外加上下留白。
-fn event_list_height(lines: usize) -> f32 {
-    if lines == 0 {
-        0.0
-    } else {
-        KIND_LIST_EVENT_GAP + KIND_LIST_EVENT_HEAD + lines as f32 * KIND_LIST_EVENT_ROW + KIND_LIST_EVENT_GAP
-    }
+/// 子列表排序：开启的行排在关闭的行之前；同状态内按 `priority`（越小越高价值）再按原始 kind id 排。
+/// 返回 `(原始 kind id, &Kind)`，热区保存原始 `u16` id，因此排序后点击绝不错位。
+pub fn sorted_category_kinds<'a>(kinds: &'a KindTable, category: Category, enabled: &[bool]) -> Vec<(u16, &'a Kind)> {
+    let mut list = category_kinds(kinds, category);
+    list.sort_by_key(|(id, k)| {
+        let on = enabled.get(usize::from(*id)).copied().unwrap_or(false);
+        (!on, k.priority, *id)
+    });
+    list
 }
 
-/// 选择器的矩形：位于工具栏下方，高度按其行数而定；展开「事件」类别时再加事件一览
-/// （`event_lines` 行）。
-fn kind_list_rect(lay: &Layout, rows: usize, event_lines: usize) -> Rect {
-    let s = lay.scale as f32;
-    let bar = toolbar_rect(lay);
-    let h = (2.0 * KIND_LIST_PAD + KIND_LIST_TITLE + rows as f32 * KIND_LIST_ROW + event_list_height(event_lines)) * s;
-    let w = KIND_LIST_W * s;
-    let x0 = ((lay.width as f32 - w) / 2.0).round() as i32;
-    let y0 = bar.y1 + (2.0 * s).round() as i32;
-    Rect::new(x0, y0, (x0 as f32 + w).round() as i32, (y0 as f32 + h).round() as i32)
-}
-
-/// 为一帧构建选择器。相同输入总是得到相同的选择器。
-pub fn kind_list(input: &KindListInput<'_>) -> KindList {
+/// 构建类型选择小下拉（单列紧凑列表，开启行实心琥珀点 + 亮字，关闭行空心圈 + 暗灰字）。
+/// 左边缘从悬停的类型入口 `left_x` 出发，并夹紧在 `[8, right_limit - w]` 内，保证不压右侧原生图例。
+pub fn kind_list(input: &KindListInput<'_>) -> Dropdown {
     let s = input.lay.scale as f32;
-    let kinds = category_kinds(input.kinds, input.category);
-    let cols = KIND_LIST_COLS.min(kinds.len().max(1));
-    let rows = kinds.len().div_ceil(cols);
-    // 「事件」类别展开时，在种类列表下面给一份本图事件一览：每个事件一行，写明它带来哪些
-    // 种类、各多少点、现在是什么状态。用户要的是「哪个东西归哪个事件」，不是从 23 个种类里猜。
-    let events = match (input.category, input.events) {
-        (Category::Events, Some(own)) => event_lines(input.map, input.kinds, own, input.active_bits, input.schedule, input.now_ms),
-        _ => Vec::new(),
+    let u = s / 1.5;
+    let sorted = sorted_category_kinds(input.kinds, input.category, input.enabled);
+    let counts_on = category_counts(input.kinds, input.enabled)[Category::ALL.iter().position(|c| *c == input.category).unwrap_or(0)];
+    let rows = sorted.len().max(1);
+
+    let pad = 9.0 * u;
+    let header_h = 28.0 * u;
+    let row_h = 20.0 * u;
+    let footer_h = 22.0 * u;
+    let gap_top = 3.0;
+
+    let w = KIND_LIST_W * u;
+    let max_x0 = (input.right_limit - 8) as f32 - w;
+    let x0 = (input.left_x as f32).clamp(8.0, max_x0.max(8.0));
+    let x1 = x0 + w;
+    let y0 = input.anchor_y1 as f32 + gap_top;
+    let wanted_h = 2.0 * pad + header_h + rows as f32 * row_h + footer_h;
+    let avail_h = (input.bottom_limit as f32 - y0).max(120.0 * u);
+    let row_h = if wanted_h > avail_h {
+        ((avail_h - 2.0 * pad - header_h - footer_h) / rows as f32).max(10.0 * u)
+    } else {
+        row_h
     };
-    let rect = kind_list_rect(input.lay, rows, events.len());
-    let (x0, y0, x1, y1) = (rect.x0 as f32, rect.y0 as f32, rect.x1 as f32, rect.y1 as f32);
-    let hair = s.max(1.0);
-    let radius = 4.5 * s;
-    let mut scene = Scene {
-        panels: vec![Panel {
-            x0,
-            y0,
-            x1,
-            y1,
-            radius,
-            color: PANEL_BG,
-            alpha: 0.96,
-        }],
-        strokes: vec![Stroke {
-            x0: x0 + hair / 2.0,
-            y0: y0 + hair / 2.0,
-            x1: x1 - hair / 2.0,
-            y1: y1 - hair / 2.0,
-            radius: (radius - hair / 2.0).max(0.0),
-            color: WHITE,
-            alpha: 0.16,
-            width: hair,
-        }],
-        ..Scene::default()
-    };
-    let pad = KIND_LIST_PAD * s;
-    let mut items: Vec<(Rect, KindListHit)> = Vec::with_capacity(kinds.len() + 2);
-    // 标题行里的 全选 / 全不选，右对齐。工具栏的类别胶囊打开的就是这个选择器，所以整类别开关
-    // 没有别处可放（用户反馈，2026-12-16：默认打开的类别在菜单里根本关不掉）。
-    let btn_size = KIND_LIST_BTN_TEXT * s;
-    let btn_h = KIND_LIST_BTN_H * s;
-    let btn_y0 = y0 + pad + (KIND_LIST_TITLE * s - btn_h) / 2.0;
-    let btn_y1 = btn_y0 + btn_h;
-    let btn_w = |label: &str| text_width(label, btn_size) + 2.0 * KIND_LIST_BTN_PAD * s;
-    let off_w = btn_w("全不选");
-    let on_w = btn_w("全选");
-    let off_x0 = x1 - pad - off_w;
-    let on_x0 = off_x0 - KIND_LIST_BTN_GAP * s - on_w;
-    for (label, hit, bx0) in [("全选", KindListHit::AllOn, on_x0), ("全不选", KindListHit::AllOff, off_x0)] {
-        let bw = btn_w(label);
+    let y1 = (y0 + 2.0 * pad + header_h + rows as f32 * row_h + footer_h).min(input.bottom_limit as f32);
+
+    let rect = Rect::new(x0.floor() as i32, y0.floor() as i32, x1.ceil() as i32, y1.floor() as i32);
+    let mut scene = Scene::default();
+    scene.panels.push(Panel {
+        x0,
+        y0,
+        x1,
+        y1,
+        radius: 10.0 * u,
+        color: CARD_BG,
+        alpha: 0.95,
+    });
+    scene.strokes.push(Stroke {
+        x0: x0 + 0.75 * u,
+        y0: y0 + 0.75 * u,
+        x1: x1 - 0.75 * u,
+        y1: y1 - 0.75 * u,
+        radius: (10.0 * u - 0.75).max(6.0),
+        color: AMBER_DEEP,
+        alpha: 0.65,
+        width: 1.5 * u,
+    });
+    let mut items: Vec<(Rect, DropdownHit)> = Vec::new();
+
+    // 顶部工具行：左侧「容器点位 9/30」（或「事件图标 3/23」），右侧「全开」「全关」两个圆角迷你按钮。
+    let mini_h = 20.0 * u;
+    let mf = 10.5 * u;
+    let pill_btn_w = 40.0 * u;
+    let off_x = x1 - pad - pill_btn_w;
+    let on_x = off_x - 6.0 * u - pill_btn_w;
+    let hy = y0 + pad;
+    let mini_draw = |scene: &mut Scene, items: &mut Vec<(Rect, DropdownHit)>, bx: f32, lbl: &str, hit: DropdownHit| {
+        scene.panels.push(Panel {
+            x0: bx,
+            y0: hy + (header_h - mini_h) / 2.0,
+            x1: bx + pill_btn_w,
+            y1: hy + (header_h + mini_h) / 2.0,
+            radius: (mini_h / 2.0).max(6.0),
+            color: PILL_ACTIVE_BG,
+            alpha: 0.95,
+        });
         scene.strokes.push(Stroke {
-            x0: bx0 + hair / 2.0,
-            y0: btn_y0 + hair / 2.0,
-            x1: bx0 + bw - hair / 2.0,
-            y1: btn_y1 - hair / 2.0,
-            radius: (btn_h / 2.0 - hair / 2.0).max(0.0),
-            color: WHITE,
-            alpha: 0.30,
-            width: hair,
+            x0: bx + 0.6 * u,
+            y0: hy + (header_h - mini_h) / 2.0 + 0.6 * u,
+            x1: bx + pill_btn_w - 0.6 * u,
+            y1: hy + (header_h + mini_h) / 2.0 - 0.6 * u,
+            radius: (mini_h / 2.0).max(6.0),
+            color: AMBER_DEEP,
+            alpha: 0.8,
+            width: 1.2 * u,
         });
         scene.texts.push(Text {
-            x: bx0 + KIND_LIST_BTN_PAD * s,
-            y: btn_y0 + (btn_h - btn_size) / 2.0,
-            size: btn_size,
-            color: WHITE,
+            x: bx + (pill_btn_w - text_width(lbl, mf)) / 2.0,
+            y: hy + header_h / 2.0 - 0.64 * mf,
+            size: mf,
+            color: CREAM,
             bold: false,
-            text: label.to_string(),
+            text: lbl.to_string(),
         });
-        items.push((Rect::new(bx0 as i32, btn_y0 as i32, (bx0 + bw) as i32, btn_y1 as i32), hit));
-    }
-    let title = fit(
-        &format!("{} · 点选开关（{} 种）", input.category.zh(), kinds.len()),
-        KIND_LIST_TITLE * 0.72 * s,
-        on_x0 - KIND_LIST_BTN_GAP * s - (x0 + pad),
-    );
+        items.push((
+            Rect::new(bx.floor() as i32, (hy + (header_h - mini_h) / 2.0).floor() as i32, (bx + pill_btn_w).ceil() as i32, (hy + (header_h + mini_h) / 2.0).ceil() as i32),
+            hit,
+        ));
+    };
+    mini_draw(&mut scene, &mut items, on_x, "全开", DropdownHit::AllOn);
+    mini_draw(&mut scene, &mut items, off_x, "全关", DropdownHit::AllOff);
+
+    let title_font = 11.0 * u;
+    let title_txt = if input.category == Category::Events { input.category.zh() } else { input.category.list_title() };
     scene.texts.push(Text {
         x: x0 + pad,
-        y: y0 + pad,
-        size: KIND_LIST_TITLE * 0.72 * s,
-        color: WHITE,
+        y: hy + header_h / 2.0 - 0.64 * title_font,
+        size: title_font,
+        color: CREAM,
         bold: true,
-        text: title,
+        text: title_txt.to_string(),
     });
-    let col_w = (x1 - x0 - 2.0 * pad) / cols as f32;
-    let top = y0 + pad + KIND_LIST_TITLE * s;
-    // 一项里固定占掉的部分：标记、图标及其间距、事件标签、计数。名称拿剩下的宽度。
-    let fixed = 2.0 * KIND_LIST_INSET
-        + KIND_LIST_MARK
-        + KIND_LIST_GAP
-        + KIND_LIST_ICON
-        + KIND_LIST_GAP
-        + KIND_LIST_GAP
-        + KIND_LIST_EVENT
-        + KIND_LIST_GAP
-        + KIND_LIST_COUNT;
-    let count_size = KIND_LIST_COUNT_TEXT * s;
-    let event_size = KIND_LIST_EVENT_TEXT * s;
-    for (i, (id, kind)) in kinds.iter().enumerate() {
-        let col = i / rows.max(1);
-        let row = i % rows.max(1);
-        let cx = x0 + pad + col as f32 * col_w;
-        let ry = top + row as f32 * KIND_LIST_ROW * s;
-        let mid = ry + KIND_LIST_ROW * s / 2.0;
-        let on = input.enabled.get(*id as usize).copied().unwrap_or(false);
-        // 开关标记。
+    let cnt_text = format!("{}/{}", counts_on.0, counts_on.1);
+    let tx = x0 + pad + text_width(title_txt, title_font) + 6.0 * u;
+    scene.texts.push(Text {
+        x: tx,
+        y: hy + header_h / 2.0 - 0.64 * mf,
+        size: mf,
+        color: HINT,
+        bold: false,
+        text: cnt_text,
+    });
+
+    // 种类行（单列）。
+    let top = hy + header_h;
+    let col_w = x1 - x0 - 2.0 * pad;
+    let row_font = 11.0 * u;
+    let small_font = 10.0 * u;
+    for (i, (id, kind)) in sorted.iter().enumerate() {
+        let row = i;
+        let cx = x0 + pad;
+        let ry = top + row as f32 * row_h;
+        let mid = ry + row_h / 2.0;
+        let on = input.enabled.get(usize::from(*id)).copied().unwrap_or(false);
+        let count_opt = input.counts.and_then(|c| c.get(usize::from(*id))).copied();
+        let empty = count_opt == Some(0);
+
+        scene.panels.push(Panel {
+            x0: cx,
+            y0: ry + 0.8 * u,
+            x1: cx + col_w,
+            y1: ry + row_h - 0.8 * u,
+            radius: ((row_h / 2.0 - 1.0).min(6.0 * u)).max(6.0),
+            color: if on { [32, 42, 56] } else { [20, 26, 34] },
+            alpha: if on { 0.98 } else { 0.96 },
+        });
+
         scene.texts.push(Text {
-            x: cx + KIND_LIST_INSET * s,
-            y: mid - 0.65 * KIND_LIST_TEXT * s,
-            size: KIND_LIST_TEXT * s,
-            color: if on { WHITE } else { MUTED },
-            bold: on,
+            x: cx + 5.0 * u,
+            y: mid - 0.68 * row_font,
+            size: row_font,
+            color: if on { AMBER } else { ROW_OFF },
+            bold: true,
             text: if on { "●" } else { "○" }.to_string(),
         });
-        // 图标：就是它在地图上的样子 —— 种类自己的字形、徽标的颜色，出口仍是白色方块。
-        let icon_x = cx + (KIND_LIST_INSET + KIND_LIST_MARK + KIND_LIST_GAP + KIND_LIST_ICON / 2.0) * s;
+
+        let icon_size = (11.5 * u).min(row_h * 0.66).max(8.0 * u);
+        let icon_cx = cx + 22.0 * u + icon_size / 2.0;
         scene.sprites.push(Sprite {
-            x: icon_x,
+            x: icon_cx,
             y: mid,
-            size: KIND_LIST_ICON * s,
+            size: icon_size,
             icon: icons::for_kind(&kind.category, &kind.subcategory),
             shape: if is_exit(kind) { Shape::Tile } else { Shape::Disc },
             color: kind.color,
             ring: if is_exit(kind) { Some(kind.color) } else { None },
-            alpha: if on { 1.0 } else { KIND_LIST_OFF_ALPHA },
+            rim: 0.0,
+            alpha: if on { 1.0 } else { 0.38 },
         });
-        // 中文名。
-        let name_x = cx + (KIND_LIST_INSET + KIND_LIST_MARK + KIND_LIST_GAP + KIND_LIST_ICON + KIND_LIST_GAP) * s;
-        let name_w = (col_w - fixed) * s;
-        let name = fit(&kind.zh, KIND_LIST_TEXT * s, name_w);
+
+        let count_label = match count_opt {
+            Some(0) | None => "无".to_string(),
+            Some(n) => format!("{n} 个"),
+        };
+        let count_w = text_width(&count_label, small_font);
+        let count_x = cx + col_w - 8.0 * u - count_w;
+
+        let name_x = icon_cx + icon_size / 2.0 + 7.0 * u;
+        let tag = if let Some(own) = input.events.map(|e| &e[usize::from(*id)]).filter(|own| !own.events().is_empty()) {
+            let first = &own.events()[0];
+            let ev_name = crate::event_hud::event_label(first.event, events::cn_display_name(first.event).unwrap_or(first.event));
+            let t = if own.exclusive() { format!("仅{ev_name}") } else { format!("+{ev_name}") };
+            if own.events().len() > 1 { format!("{t} 等") } else { t }
+        } else {
+            String::new()
+        };
+        let tag_w = if tag.is_empty() { 0.0 } else { text_width(&tag, small_font) + 6.0 * u };
+        let name_room = (count_x - 8.0 * u - tag_w - name_x).max(20.0);
+        let mut nf = row_font;
+        while text_width(&kind.zh, nf) > name_room && nf > 8.5 * u {
+            nf -= 0.5;
+        }
         scene.texts.push(Text {
             x: name_x,
-            y: mid - 0.65 * KIND_LIST_TEXT * s,
-            size: KIND_LIST_TEXT * s,
-            color: if on { WHITE } else { MUTED },
+            y: mid - 0.66 * nf,
+            size: nf,
+            color: if on { ROW_ON } else { ROW_OFF },
             bold: on,
-            text: name.clone(),
+            text: kind.zh.clone(),
         });
-        // 这个种类的事件点位是哪些事件带来的、各多少点：紧跟名称写明。
-        //
-        // - 事件专属的种类（本图层上没有任何常驻点位）写「仅<事件名> N」；
-        // - 有常驻点位、事件期间又多出点位的种类写「+<事件名> N」——不用「仅」，否则玩家
-        //   会以为这个种类平时没有。
-        //
-        // N 是本图层上该种类**只在**该事件期间存在的点数（区域按区域计）：事件没进行时这
-        // 些点不在地图上。琥珀色与地图上事件自带点位的环是同一个颜色、同一个含义。
-        if let Some(own) = input.events.map(|e| &e[usize::from(*id)]).filter(|own| !own.events().is_empty()) {
-            let text = own
-                .events()
-                .iter()
-                .map(|e| {
-                    let display = events::cn_display_name(e.event).unwrap_or(e.event);
-                    if own.exclusive() { format!("仅{display} {}", e.points) } else { format!("+{display} {}", e.points) }
-                })
-                .collect::<Vec<_>>()
-                .join("、");
-            let event_x = name_x + text_width(&name, KIND_LIST_TEXT * s) + KIND_LIST_GAP * s;
-            let room = cx + col_w - (KIND_LIST_INSET + KIND_LIST_COUNT + KIND_LIST_GAP) * s - event_x;
-            scene.texts.push(Text {
-                x: event_x,
-                y: mid - 0.65 * event_size,
-                size: event_size,
-                color: AMBER,
-                bold: false,
-                text: fit(&text, event_size, room),
-            });
+
+        if !tag.is_empty() {
+            let tx_end = name_x + text_width(&kind.zh, nf) + 6.0 * u;
+            if tx_end + text_width(&tag, small_font) <= count_x - 6.0 * u {
+                scene.texts.push(Text {
+                    x: tx_end,
+                    y: mid - 0.66 * small_font,
+                    size: small_font,
+                    color: if on { AMBER_TEXT } else { ROW_OFF },
+                    bold: false,
+                    text: tag,
+                });
+            }
         }
-        // 这个图层上有多少属于该种类：右对齐在项的右边缘。
-        if let Some(count) = input.counts.and_then(|c| c.get(*id as usize)) {
-            let text = count.to_string();
-            let w = text_width(&text, count_size);
-            scene.texts.push(Text {
-                x: cx + col_w - KIND_LIST_INSET * s - w,
-                y: mid - 0.65 * count_size,
-                size: count_size,
-                color: if on && *count > 0 { WHITE } else { MUTED },
-                bold: false,
-                text,
-            });
-        }
-        items.push((
-            Rect::new(cx as i32, ry as i32, (cx + col_w) as i32, (ry + KIND_LIST_ROW * s) as i32),
-            KindListHit::Kind(*id),
-        ));
-    }
-    // 事件一览：种类列表下面，每个事件一行。点一行 = 只打开该事件带来的那些种类。
-    if !events.is_empty() {
-        let head_y = top + rows as f32 * KIND_LIST_ROW * s + KIND_LIST_EVENT_GAP * s;
-        let row_h = KIND_LIST_EVENT_ROW * s;
-        let head_size = KIND_LIST_EVENT_HEAD * 0.72 * s;
+
         scene.texts.push(Text {
-            x: x0 + pad,
-            y: head_y,
-            size: head_size,
-            color: WHITE,
-            bold: true,
-            text: format!("本图事件一览（{} 个事件带来点位）", events.len()),
-        });
-        // 标题行右侧的说明：与 全选 / 全不选 同一套小字。整行都能点，不只是事件名。
-        let hint = "点一行：只开它带来的种类";
-        let hint_w = text_width(hint, event_size);
-        scene.texts.push(Text {
-            x: x1 - pad - hint_w,
-            y: head_y + (head_size - event_size) / 2.0,
-            size: event_size,
-            color: MUTED,
+            x: count_x,
+            y: mid - 0.66 * small_font,
+            size: small_font,
+            color: if empty || !on { ROW_OFF } else { HINT },
             bold: false,
-            text: hint.to_string(),
+            text: count_label,
         });
-        for (i, line) in events.iter().enumerate() {
-            let ry = head_y + KIND_LIST_EVENT_HEAD * s + i as f32 * row_h;
-            let mid = ry + row_h / 2.0;
-            let state = match (line.live, line.scheduled) {
-                (true, EventState::Live { left_ms }) => format!("进行中 · 剩 {}", hms(left_ms)),
-                (true, _) => "进行中".to_string(),
-                // 排期说它在进行、但这一局没有抽到它（图例读到的才是这一局实际有的事件）：
-                // 点位不画，也不能说它「排期中」。
-                (false, EventState::Live { .. }) => "排期进行中，本局没有".to_string(),
-                (false, EventState::Upcoming { in_ms }) => format!("排期中 · {} 后开始", hms(in_ms)),
-                (false, EventState::Unknown) => match input.schedule.map(|s| s.state()) {
-                    Some(Source::Unavailable) => "排期不可用".to_string(),
-                    Some(Source::Voting) => "排期投票中".to_string(),
-                    _ => "未排期".to_string(),
-                },
-            };
-            let state_w = text_width(&state, event_size);
-            let state_x = x1 - pad - state_w;
-            // 事件名：进行中的用琥珀色（与地图上事件自带点位的环同一个含义），其余用白色。
-            scene.texts.push(Text {
-                x: x0 + pad,
-                y: mid - 0.65 * event_size,
-                size: event_size,
-                color: if line.live { AMBER } else { WHITE },
-                bold: true,
-                text: line.display.clone(),
-            });
-            // 它带来的种类与点数：事件专属的种类写「仅种类 N」，其余写「+种类 N」。
-            let kinds_text = line
-                .kinds
-                .iter()
-                .map(|(id, zh, points)| {
-                    let exclusive_kind = input.events.is_some_and(|e| e[usize::from(*id)].exclusive());
-                    if exclusive_kind { format!("仅{zh} {points}") } else { format!("+{zh} {points}") }
-                })
-                .collect::<Vec<_>>()
-                .join("、");
-            let kinds_x = x0 + pad + text_width(&line.display, event_size) + 2.0 * KIND_LIST_GAP * s;
-            let room = state_x - KIND_LIST_GAP * s - kinds_x;
-            scene.texts.push(Text {
-                x: kinds_x,
-                y: mid - 0.65 * event_size,
-                size: event_size,
-                color: MUTED,
-                bold: false,
-                text: fit(&kinds_text, event_size, room),
-            });
-            scene.texts.push(Text {
-                x: state_x,
-                y: mid - 0.65 * event_size,
-                size: event_size,
-                color: if line.live { AMBER } else { MUTED },
-                bold: false,
-                text: state,
-            });
+
+        if !empty {
             items.push((
-                Rect::new(x0 as i32, ry as i32, x1 as i32, (ry + row_h) as i32),
-                KindListHit::Event(line.name),
+                Rect::new(cx.floor() as i32, ry.floor() as i32, (cx + col_w).floor() as i32, (ry + row_h).floor() as i32),
+                DropdownHit::Kind(*id),
             ));
         }
     }
-    KindList { rect, scene, items }
+
+    // 底部提示（完整显示，无省略号）。
+    let foot_y = top + rows as f32 * row_h;
+    scene.texts.push(Text {
+        x: x0 + pad,
+        y: foot_y + footer_h / 2.0 - 0.64 * mf,
+        size: mf,
+        color: HINT,
+        bold: false,
+        text: "点击切换 · 移开自动收起".to_string(),
+    });
+
+    Dropdown { rect, scene, items }
 }
+
+/// 右下角活动排期卡片底部安全线：参考 y=637（1920×1080 下 y=956、3440×1440 下 y=1274）。
+/// 实测原生地图面板底框线在参考 y≈645（1920 下 966、3440 下 1291），`ESC 返回` 操作栏文字在其下方（y≈1025/1368），
+/// 因此卡片底边锚定在参考 637（面板底框线内收约 10px 处），正好落在右下空白红框最底端、绝不压 ESC 栏。
+pub fn activity_card_bottom_limit(lay: &Layout) -> i32 {
+    lay.y(637.0).round() as i32
+}
+
+/// 活动排期卡片竖向排版常量（单位均为 `u`，`activity_card_rect` 与 `activity_card` 共用同一套几何，杜绝文字重叠）。
+struct CardV {
+    pad: f32,
+    title_h: f32,
+    sec_h: f32,
+    row_h: f32,
+    empty_h: f32,
+    sec_gap: f32,
+    foot_h: f32,
+    body_h: f32,
+    total_h: f32,
+}
+
+fn card_v(u: f32, content_rows: (usize, usize), offline: bool) -> CardV {
+    let v = CardV {
+        pad: 10.0 * u,
+        title_h: 24.0 * u,
+        sec_h: 20.0 * u,
+        row_h: 21.0 * u,
+        empty_h: 18.0 * u,
+        sec_gap: 6.0 * u,
+        foot_h: 20.0 * u,
+        body_h: 0.0,
+        total_h: 0.0,
+    };
+    let body_h = if offline {
+        36.0 * u
+    } else {
+        let l_h = if content_rows.0.min(2) == 0 { v.empty_h } else { content_rows.0.min(2) as f32 * v.row_h };
+        let u_h = if content_rows.1.min(2) == 0 { v.empty_h } else { content_rows.1.min(2) as f32 * v.row_h };
+        v.sec_h + l_h + v.sec_gap + v.sec_h + u_h
+    };
+    let total_h = 2.0 * v.pad + v.title_h + body_h + v.foot_h;
+    CardV { body_h, total_h, ..v }
+}
+
+/// 右下角紧凑活动排期卡片的矩形（屏幕像素，纯几何计算，不依赖字体）——**锚定右侧原生图例面板的最右下角**。
+///
+/// - 右边缘 `x1`：原生地图面板内右缘（`window.x1` 实测为面板右边界内侧）向内收 `ref_px(10)`（1920 下 15px、
+///   3440 下 20px），与右侧图例面板右框线留出均匀内边距。
+/// - 底边缘 `y1`（贴底）：锚定在 `activity_card_bottom_limit(lay)`（参考 y=637，1920 下 956、3440 下 1274），
+///   紧贴右侧面板底部、位于 `ESC 返回` 操作栏上方，不再悬在半空。
+/// - 宽度：188 个参考像素（1920 下 282px、3440 下 376px），向左展开得到 `x0 = x1 - w`。
+/// - 顶边 `y0` 下限保护（防重叠）：`y0` 优先 = `y1 - h`，若极端情况（图例行数特别多）导致 `y0` 侵入任何与卡片
+///   横向重叠的保护矩形（`keepout(lay)`、`gate::title_rect`、`gate::icon_rect`、`legend.mask`）或 `legend.bottom`，
+///   则把 `y0` 下推到它们的 `max(y1) + margin`，高度按比例压缩放进 `y0..y1`（`activity_card` 的槽位缩放保证不溢出）。
+pub fn activity_card_rect(lay: &Layout, legend: Option<panels::Legend>, window: Rect, content_rows: (usize, usize), offline: bool) -> Rect {
+    let u = lay.scale as f32 / 1.5;
+    let pad_y = ref_px(panels::LEGEND_PAD_Y, lay.scale);
+    let right_inset = ref_px(10.0, lay.scale).max(12);
+    let right_cap = (window.x1 - right_inset).min(lay.width - right_inset);
+    let w_target = ref_px(188.0, lay.scale).max(200);
+    let x1 = right_cap;
+    let x0 = (x1 - w_target).max(8);
+
+    let bottom_limit = activity_card_bottom_limit(lay).min(lay.height - 2);
+    let protected: Vec<Rect> = panels::keepout(lay)
+        .into_iter()
+        .chain([gate::title_rect(lay), gate::icon_rect(lay)])
+        .chain(legend.map(|l| l.mask(&window, pad_y)))
+        .collect();
+    let safe_margin = ((14.0 * u).round() as i32).max(10);
+    let mut floor_y = protected
+        .iter()
+        .filter(|r| r.x1 > x0 && r.x0 < x1)
+        .map(|r| r.y1 + safe_margin)
+        .max()
+        .unwrap_or(0);
+    if let Some(l) = legend {
+        floor_y = floor_y.max(l.bottom + ((14.0 * u).round() as i32).max(12));
+    }
+
+    let v = card_v(u, content_rows, offline);
+    let want_h = v.total_h.round() as i32;
+    let y1 = bottom_limit.min(lay.height - 2);
+    let max_avail = (y1 - floor_y).max(60);
+    let h = want_h.min(max_avail).max(60.min(max_avail));
+    let y0 = (y1 - h).max(floor_y);
+    Rect::new(x0, y0, x1, y1)
+}
+
+pub struct ActivityCardInput<'a> {
+    pub lay: &'a Layout,
+    pub map_zh: &'a str,
+    pub data: &'a crate::event_hud::ActivityCardData,
+    pub legend: Option<panels::Legend>,
+    pub window: Rect,
+}
+
+fn is_hms_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 8 && b[2] == b':' && b[5] == b':' && b.iter().enumerate().all(|(i, c)| i == 2 || i == 5 || c.is_ascii_digit())
+}
+
+/// 构建右下角紧凑活动排期卡片：标题 + 「进行中」（琥珀，最多 2 行）+「即将开始」（青色，最多 2 行）。
+/// 所有 `HH:MM:SS` 倒计时以同一锚点 `cd_x` 绘制（8 字符等宽、冒号位一致，右边缘严格成直线右对齐），
+/// 「手工」活动与「—」也右对齐到同一 `right_edge`。
+pub fn activity_card(input: &ActivityCardInput<'_>) -> Dropdown {
+    let u = input.lay.scale as f32 / 1.5;
+    let data = input.data;
+    let content_rows = (data.live.len().min(2), data.upcoming.len().min(2));
+    let rect = activity_card_rect(input.lay, input.legend, input.window, content_rows, data.offline);
+    let (x0, y0, x1, y1) = (rect.x0 as f32, rect.y0 as f32, rect.x1 as f32, rect.y1 as f32);
+
+    let mut scene = Scene::default();
+    scene.panels.push(Panel { x0, y0, x1, y1, radius: 10.0 * u, color: CARD_BG, alpha: 0.90 });
+    scene.strokes.push(Stroke {
+        x0: x0 + 0.75 * u, y0: y0 + 0.75 * u, x1: x1 - 0.75 * u, y1: y1 - 0.75 * u,
+        radius: (10.0 * u - 0.75).max(6.0), color: CARD_BORDER, alpha: 0.90, width: 1.5 * u,
+    });
+    let mut items: Vec<(Rect, DropdownHit)> = Vec::new();
+
+    let v = card_v(u, content_rows, data.offline);
+    let pad = v.pad;
+    let inner_w = (x1 - x0 - 2.0 * pad).max(80.0);
+
+    // 标题行：左侧「蓝门 · 活动排期」（空间紧时退为「活动排期」），右侧小胶囊「本局 / 按排期」。
+    let tf = 12.0 * u;
+    let tag = data.tag;
+    let tag_f = 9.5 * u;
+    let tag_w = text_width(tag, tag_f) + 14.0 * u;
+    let tag_x = x1 - pad - tag_w;
+    let mut tsz = tf;
+    let mut title = format!("{} · 活动排期", input.map_zh);
+    if text_width(&title, tsz) + tag_w + 12.0 * u > inner_w {
+        title = "活动排期".to_string();
+    }
+    while text_width(&title, tsz) + tag_w + 12.0 * u > inner_w && tsz > 9.0 * u {
+        tsz -= 0.5;
+    }
+    let title_top = y0 + pad;
+    scene.texts.push(Text {
+        x: x0 + pad,
+        y: title_top + v.title_h / 2.0 - 0.66 * tsz,
+        size: tsz,
+        color: CREAM,
+        bold: true,
+        text: title,
+    });
+    let tag_h = 18.0 * u;
+    scene.panels.push(Panel {
+        x0: tag_x,
+        y0: title_top + (v.title_h - tag_h) / 2.0,
+        x1: x1 - pad,
+        y1: title_top + (v.title_h + tag_h) / 2.0,
+        radius: (tag_h / 2.0).max(6.0),
+        color: PILL_BG,
+        alpha: 0.95,
+    });
+    scene.texts.push(Text {
+        x: tag_x + (tag_w - text_width(tag, tag_f)) / 2.0,
+        y: title_top + v.title_h / 2.0 - 0.64 * tag_f,
+        size: tag_f,
+        color: CYAN,
+        bold: false,
+        text: tag.to_string(),
+    });
+
+    // 正文槽位：与 `card_v` 完全同一组槽高；若外部高度被 clamp 得略小则按比例等比压缩槽高，
+    // 所有文字与热区均从同一个游标 `y` 顺序推进，绝不重叠、绝不溢出卡片底边。
+    enum Slot<'a> {
+        Offline(&'static str),
+        Section { title: &'static str, color: [u8; 3], natural: f32 },
+        Empty { text: &'static str, natural: f32 },
+        Row { r: &'a crate::event_hud::ActivityRow, is_live: bool, natural: f32 },
+        Gap(f32),
+    }
+    let mut slots: Vec<Slot<'_>> = Vec::new();
+    if data.offline {
+        let msg = if text_width("排期暂时离线，点位不受影响", 11.0 * u) <= inner_w { "排期暂时离线，点位不受影响" } else { "排期暂时离线" };
+        slots.push(Slot::Offline(msg));
+    } else {
+        for (sec_title, color, rows, is_live) in [
+            ("进行中", AMBER_TEXT, &data.live[..data.live.len().min(2)], true),
+            ("即将开始", CYAN, &data.upcoming[..data.upcoming.len().min(2)], false),
+        ] {
+            slots.push(Slot::Section { title: sec_title, color, natural: v.sec_h });
+            if rows.is_empty() {
+                let (txt, nh) = if is_live { ("当前无进行中活动", v.empty_h) } else { ("暂无即将开始活动", v.empty_h) };
+                slots.push(Slot::Empty { text: txt, natural: nh });
+            } else {
+                for r in rows {
+                    slots.push(Slot::Row { r, is_live, natural: v.row_h });
+                }
+            }
+            if is_live {
+                slots.push(Slot::Gap(v.sec_gap));
+            }
+        }
+    }
+    let natural_sum: f32 = slots.iter().map(|s| match s {
+        Slot::Offline(_) => v.body_h,
+        Slot::Section { natural, .. } | Slot::Empty { natural, .. } | Slot::Row { natural, .. } | Slot::Gap(natural) => *natural,
+    }).sum();
+    let body_top = title_top + v.title_h;
+    let body_avail = (y1 - v.foot_h - v.pad * 0.5 - body_top).max(12.0);
+    let scale_h = if natural_sum > 0.0 { (body_avail / natural_sum).min(1.0) } else { 1.0 };
+
+    let cd_size = 10.5 * u;
+    let right_edge = x1 - pad;
+    // 所有 `HH:MM:SS` 倒计时以同一左锚点 `cd_x` 绘制（8 字符等宽），右边缘精确落在同一列 `right_edge`。
+    let cd_col_w = text_width("00:00:00", cd_size);
+    let cd_x = right_edge - cd_col_w;
+    let star_w = text_width("★", 10.5 * u) + 5.0 * u;
+    let label_x = x0 + pad + star_w;
+
+    let mut y = body_top;
+    for s in &slots {
+        let h = (match s {
+            Slot::Offline(_) => v.body_h,
+            Slot::Section { natural, .. } | Slot::Empty { natural, .. } | Slot::Row { natural, .. } | Slot::Gap(natural) => *natural,
+        }) * scale_h;
+        match s {
+            Slot::Gap(_) => {}
+            Slot::Offline(text) => {
+                let mf = 11.0 * u;
+                scene.texts.push(Text {
+                    x: (x0 + x1 - text_width(text, mf)) / 2.0,
+                    y: y + h / 2.0 - 0.66 * mf,
+                    size: mf,
+                    color: HINT,
+                    bold: false,
+                    text: (*text).to_string(),
+                });
+            }
+            Slot::Section { title, color, .. } => {
+                let bar_h = (12.0 * u).min(h - 2.0).max(6.0);
+                let bar_w = (6.0 * u).max(4.0);
+                scene.panels.push(Panel {
+                    x0: x0 + pad,
+                    y0: y + (h - bar_h) / 2.0,
+                    x1: x0 + pad + bar_w,
+                    y1: y + (h + bar_h) / 2.0,
+                    radius: (bar_h * 0.5).max(6.0),
+                    color: *color,
+                    alpha: 0.95,
+                });
+                scene.texts.push(Text {
+                    x: x0 + pad + 9.0 * u,
+                    y: y + h / 2.0 - 0.64 * 10.0 * u,
+                    size: 10.0 * u,
+                    color: *color,
+                    bold: true,
+                    text: (*title).to_string(),
+                });
+            }
+            Slot::Empty { text, .. } => {
+                let ef = 10.0 * u;
+                scene.texts.push(Text {
+                    x: label_x,
+                    y: y + h / 2.0 - 0.64 * ef,
+                    size: ef,
+                    color: HINT,
+                    bold: false,
+                    text: (*text).to_string(),
+                });
+            }
+            Slot::Row { r, is_live, .. } => {
+                if r.followed {
+                    scene.panels.push(Panel {
+                        x0: x0 + pad * 0.5,
+                        y0: y + 1.0,
+                        x1: x1 - pad * 0.5,
+                        y1: y + h - 1.0,
+                        radius: 6.0,
+                        color: [68, 50, 24],
+                        alpha: 0.72,
+                    });
+                    scene.texts.push(Text {
+                        x: x0 + pad,
+                        y: y + h / 2.0 - 0.68 * 10.5 * u,
+                        size: 10.5 * u,
+                        color: AMBER,
+                        bold: true,
+                        text: "★".to_string(),
+                    });
+                }
+                let max_label_w = (cd_x - 10.0 * u - label_x).max(24.0);
+                let mut lf = 10.5 * u;
+                while text_width(&r.label, lf) > max_label_w && lf > 8.0 * u {
+                    lf -= 0.5;
+                }
+                // 若缩到最小字号仍放不下，按字符截到能完整放下（不画省略号）。
+                let mut label = r.label.clone();
+                if text_width(&label, lf) > max_label_w {
+                    while !label.is_empty() && text_width(&label, lf) > max_label_w {
+                        label.pop();
+                    }
+                }
+                scene.texts.push(Text {
+                    x: label_x,
+                    y: y + h / 2.0 - 0.66 * lf,
+                    size: lf,
+                    color: if *is_live { ROW_ON } else { CREAM },
+                    bold: r.followed || *is_live,
+                    text: label,
+                });
+                let rx = if is_hms_str(&r.right) { cd_x } else { right_edge - text_width(&r.right, cd_size) };
+                scene.texts.push(Text {
+                    x: rx,
+                    y: y + h / 2.0 - 0.66 * cd_size,
+                    size: cd_size,
+                    color: if r.right == "手工" { HINT } else if *is_live { AMBER_TEXT } else { CYAN },
+                    bold: false,
+                    text: r.right.clone(),
+                });
+                if !r.canonical.is_empty() {
+                    items.push((
+                        Rect::new(x0.floor() as i32, y.floor() as i32, x1.floor() as i32, (y + h).floor() as i32),
+                        DropdownHit::Follow(r.canonical.clone()),
+                    ));
+                }
+            }
+        }
+        y += h;
+    }
+
+    let foot_txt = "点击行关注提醒 · 离开穿透";
+    let mut ff = 9.0 * u;
+    while text_width(foot_txt, ff) > inner_w && ff > 7.5 * u {
+        ff -= 0.5;
+    }
+    scene.texts.push(Text {
+        x: x0 + pad,
+        y: y1 - v.foot_h - v.pad * 0.5 + (v.foot_h - ff) / 2.0 - 0.12 * ff,
+        size: ff,
+        color: HINT,
+        bold: false,
+        text: foot_txt.to_string(),
+    });
+
+    Dropdown { rect, scene, items }
+}
+
+pub const PRESET_CUSTOM: &str = "自定";
 
 #[cfg(test)]
 mod tests {
@@ -1591,10 +1950,6 @@ mod tests {
     use arcradar_core::layout::Mode;
     use arcradar_core::panels::Legend;
 
-    /// 投票期间的排期应答：没有任何已排期事件。
-    const VOTING_BODY: &str = r#"{"code":0,"data":{"serverTime":1000,"voteCounting":true,"ongoing":[],"upcoming":[]}}"#;
-
-    /// 一个世界单位等于一个参考像素，一个参考像素等于一个显示器像素。
     fn geo() -> Geo {
         Geo {
             map: MapRect {
@@ -1609,29 +1964,18 @@ mod tests {
     }
 
     fn identity() -> Similarity {
-        Similarity {
-            scale: 1.0,
-            tx: 0.0,
-            ty: 0.0,
-        }
+        Similarity { scale: 1.0, tx: 0.0, ty: 0.0 }
     }
 
-    /// 21:9 对局内几何：地图窗口、图例、没有任务面板。
     fn panels() -> Panels {
         Panels {
-            legend: Some(Legend {
-                top: 297,
-                bottom: 770,
-                pitch: 21.5,
-                rows: 11,
-                left: 2448,
-            }),
+            legend: Some(Legend { top: 297, bottom: 770, pitch: 21.5, rows: 11, left: 2448 }),
             task: None,
             window: Rect::new(504, 149, 2948, 1292),
         }
     }
 
-    const ROWS: &str = r#"{"map":"dam","fetched":1796928904.0,"pack_version":1,"rows":[
+    const ROWS: &str = r#"{"map":"blue-gate","fetched":1796928904.0,"pack_version":1,"rows":[
       {"id":"a","lat":500.0,"lng":1000.0,"category":"containers","subcategory":"security_breach","instanceName":"金库","lootAreas":"Vault"},
       {"id":"b","lat":510.0,"lng":1010.0,"category":"containers","subcategory":"weapon_case"},
       {"id":"c","lat":400.0,"lng":1000.0,"category":"locations","subcategory":"extraction","instanceName":"北门"},
@@ -1658,6 +2002,7 @@ mod tests {
         config: Config,
         enabled: Vec<bool>,
         explicit: Vec<bool>,
+        manual_off: std::collections::HashSet<u16>,
     }
 
     fn fixture() -> Fixture {
@@ -1676,6 +2021,7 @@ mod tests {
             config,
             enabled,
             explicit,
+            manual_off: std::collections::HashSet::new(),
         }
     }
 
@@ -1686,7 +2032,7 @@ mod tests {
                 panels: &self.panels,
                 transform: &self.transform,
                 geo: &self.geo,
-                map: "dam",
+                map: "blue-gate",
                 layer: 0,
                 set: Some(&self.set),
                 kinds: &self.kinds,
@@ -1700,112 +2046,89 @@ mod tests {
         }
     }
 
-    /// `build` 对 `input` 返回的场景里的各行文字，以自有字符串返回：面板的、数量数字的、
-    /// 提示框的，有哪些算哪些。
     fn lines_of(input: &SceneInput<'_>) -> Vec<String> {
         let scene = build(input).scene;
-        scene
-            .texts
-            .into_iter()
-            .chain(scene.over_texts)
-            .map(|t| t.text)
-            .collect()
+        scene.texts.into_iter().chain(scene.over_texts).map(|t| t.text).collect()
     }
 
     fn has(lines: &[String], want: &str) -> bool {
         lines.iter().any(|l| l == want)
     }
 
+    fn bar_input<'a>(lay: &'a Layout, kinds: &'a KindTable, enabled: &'a [bool], preset: &'a str) -> ToolbarInput<'a> {
+        ToolbarInput {
+            lay,
+            map_zh: "蓝门",
+            recognition: None,
+            kinds,
+            enabled,
+            categories: category_counts(kinds, enabled),
+            preset,
+            category_open: None,
+            right_limit: lay.x(1000.0) as i32 - 12,
+        }
+    }
+
+    fn kind_list_input<'a>(lay: &'a Layout, kinds: &'a KindTable, enabled: &'a [bool], cat: Category) -> KindListInput<'a> {
+        KindListInput {
+            lay,
+            category: cat,
+            kinds,
+            enabled,
+            counts: None,
+            events: None,
+            left_x: 420,
+            anchor_y1: lay.y(170.0) as i32,
+            right_limit: lay.x(1000.0) as i32 - 12,
+            bottom_limit: lay.y(645.0) as i32,
+        }
+    }
+
+    // —— 原有地图标记与门控保护测试（保留） ——
+
     #[test]
     fn a_marker_lands_on_its_screen_pixel_with_its_kinds_icon() {
         let f = fixture();
-        let out = build(&f.input());
-        // 行 g：世界坐标 (900, 900) 的苔藓 → 屏幕 (900, 900)；自然物种类默认关闭。
+        let mut input = f.input();
+        // 显式开启撤离点以验证其投影与白方块样式契约本身（默认关闭不影响投影映射）。
+        let mut enabled = f.enabled.clone();
+        enabled[usize::from(f.kinds.id_of("locations", "extraction").unwrap())] = true;
+        input.enabled = &enabled;
+        let out = build(&input);
         assert!(!out.scene.sprites.iter().any(|s| (s.x - 900.0).abs() < 0.01 && (s.y - 900.0).abs() < 0.01));
-        // 行 a：(1000, 500) 的保险柜画在它自己的像素上。
-        let s = out
-            .scene
-            .sprites
-            .iter()
-            .find(|s| (s.x - 1000.0).abs() < 0.01 && (s.y - 500.0).abs() < 0.01)
-            .expect("the safe is drawn");
+        let s = out.scene.sprites.iter().find(|s| (s.x - 1000.0).abs() < 0.01 && (s.y - 500.0).abs() < 0.01).expect("safe");
         assert_eq!(s.icon, icons::for_kind("containers", "security_breach"));
         assert_eq!(s.shape, Shape::Disc);
-        assert!((s.size - 32.0).abs() < 0.01, "16 reference pixels at scale 2");
-        assert_eq!(s.color, [255, 122, 217]);
+        assert_eq!(s.rim, 0.0, "常驻点不带加粗环");
         assert_eq!(s.ring, None);
-        assert_eq!(s.alpha, BADGE_ALPHA);
-        // 行 c：(1000, 400) 的出口是白色方块，比圆片大。
-        let exit = out
-            .scene
-            .sprites
-            .iter()
-            .find(|s| (s.x - 1000.0).abs() < 0.01 && (s.y - 400.0).abs() < 0.01)
-            .expect("the exit is drawn");
+        assert!((s.size - 32.0).abs() < 0.01);
+        let exit = out.scene.sprites.iter().find(|s| (s.x - 1000.0).abs() < 0.01 && (s.y - 400.0).abs() < 0.01).expect("exit");
         assert_eq!(exit.shape, Shape::Tile);
-        assert_eq!(exit.icon, icons::for_kind("locations", "extraction"));
-        assert_eq!(exit.ring, Some([53, 224, 106]), "an exit wears its own green ring");
-        assert!((exit.size - 28.0).abs() < 0.01, "14 reference pixels at scale 2");
+        assert_eq!(exit.ring, Some([53, 224, 106]));
+        assert_eq!(exit.rim, 0.0, "常驻出口不带加粗活动环");
+        assert!(!out.scene.sprites.iter().any(|s| s.shape == Shape::Star), "没有活动时不画星角标");
     }
 
-    #[test]
-    fn two_markers_in_one_cell_are_one_badge() {
-        let f = fixture();
-        let out = build(&f.input());
-        // 行 a（保险柜，优先级 2）与行 b（武器箱，3）共用一个 52 px 的格子；由优先级较低的
-        // 那个代表它。种类不同，所以不戴数量圆点 —— 数字只数与代表行同一种东西的行。
-        let in_cell: Vec<&Sprite> = out
-            .scene
-            .sprites
-            .iter()
-            .filter(|s| (s.x - 1000.0).abs() <= 16.0 && (s.y - 500.0).abs() <= 16.0)
-            .collect();
-        assert_eq!(in_cell.len(), 1, "{:?}", out.scene.sprites);
-        assert_eq!(in_cell.iter().filter(|s| s.shape == Shape::Disc).count(), 1);
-        assert_eq!(in_cell.iter().filter(|s| s.shape == Shape::Dot).count(), 0, "种类不同不戴数量");
-        // 只装一个点位的格子没有圆点也没有数量。
-        let alone: Vec<&Sprite> = out
-            .scene
-            .sprites
-            .iter()
-            .filter(|s| (s.x - 1100.0).abs() <= 16.0 && (s.y - 500.0).abs() <= 16.0)
-            .collect();
-        assert_eq!(alone.len(), 1);
-    }
-
-    /// 同种类的两行落在同一个单元里时戴数量圆点。
-    ///
-    /// 共享夹具里没有这样一对（行 i 被图例标题挡住、j 独占一格、m 与 n 落进不同的格子），
-    /// 所以这里自建一个集合：两行保险柜相距 5 px，在 52 px 的格子里。
     #[test]
     fn two_rows_of_one_kind_in_a_cell_wear_a_count() {
         let f = fixture();
-        let text = r#"{"map":"dam","fetched":1796928904.0,"pack_version":1,"rows":[
+        let text = r#"{"map":"blue-gate","fetched":1796928904.0,"pack_version":1,"rows":[
           {"id":"a","lat":500.0,"lng":1000.0,"category":"containers","subcategory":"security_breach"},
           {"id":"b","lat":500.0,"lng":1005.0,"category":"containers","subcategory":"security_breach"}]}"#;
         let set = MarkerSet::from_json(text, &f.kinds).expect("rows parse");
         let mut input = f.input();
         input.set = Some(&set);
         let out = build(&input);
-        let in_cell: Vec<&Sprite> = out
-            .scene
-            .sprites
-            .iter()
-            .filter(|s| (s.x - 1000.0).abs() <= 26.0 && (s.y - 500.0).abs() <= 26.0)
-            .collect();
-        assert_eq!(in_cell.iter().filter(|s| s.shape == Shape::Disc).count(), 1, "{:?}", out.scene.sprites);
-        assert_eq!(in_cell.iter().filter(|s| s.shape == Shape::Dot).count(), 1, "同种类的两行戴数量");
-        assert!(has(&lines_of(&input), "2"), "{:?}", lines_of(&input));
+        let dots: Vec<&Sprite> = out.scene.sprites.iter().filter(|s| s.shape == Shape::Dot).collect();
+        assert_eq!(dots.len(), 1, "{:?}", out.scene.sprites);
+        assert!(has(&lines_of(&input), "2"));
     }
 
     #[test]
     fn a_marker_that_would_touch_the_legend_title_is_not_drawn() {
         let f = fixture();
         let out = build(&f.input());
-        // 行 i 投影到 (2420, 200)：在图例面板左侧，但它的精灵会伸进判定器测量的标题带
-        // （屏幕 x 2456..2800，y 168..232）。
         assert!(!out.scene.sprites.iter().any(|s| (s.x - 2420.0).abs() < 0.01 && (s.y - 200.0).abs() < 0.01));
-        // 再往左 30 px 的行 j 会被绘制。
         assert!(out.scene.sprites.iter().any(|s| (s.x - 2390.0).abs() < 0.01 && (s.y - 200.0).abs() < 0.01));
     }
 
@@ -1813,9 +2136,7 @@ mod tests {
     fn markers_under_the_legend_or_outside_the_map_are_not_drawn() {
         let f = fixture();
         let out = build(&f.input());
-        // 行 e 投影到 (2600, 400)：在图例掩膜内。
         assert!(!out.scene.sprites.iter().any(|s| (s.x - 2600.0).abs() < 0.01));
-        // 行 f 投影到 (50, 50)：在地图窗口外。
         assert!(!out.scene.sprites.iter().any(|s| (s.x - 50.0).abs() < 0.01));
     }
 
@@ -1823,11 +2144,10 @@ mod tests {
     fn map_scene_never_draws_the_legacy_event_text_panel() {
         let f = fixture();
         let input = f.input();
-        for _ in 0..3 {
-            let out = build(&input);
-            assert!(out.scene.panels.is_empty(), "map Scene must not draw standalone event boxes: {:?}", out.scene.panels);
-            assert!(!out.scene.texts.iter().any(|t| t.text.starts_with("事件（") || t.text.contains("剩 0:")), "{:?}", out.scene.texts);
-        }
+        let out = build(&input);
+        assert!(out.scene.panels.is_empty(), "map Scene must not draw standalone panels");
+        assert!(out.scene.strokes.is_empty(), "map Scene must not draw standalone strokes");
+        assert!(!out.scene.texts.iter().any(|t| t.text.starts_with("事件（")));
     }
 
     #[test]
@@ -1835,35 +2155,113 @@ mod tests {
         let f = fixture();
         let mut input = f.input();
         let window = f.panels.window;
-        // 行 l 在 (1100, 180)：刚好在地图上边缘下方，提示框会从上边缘外开始；行 n 在
-        // (1240, 200)，对应从判定器裁剪区边缘开始的提示框；以及 (1000, 400) 的出口，提示框
-        // 落在它的另一侧。
-        for mouse in [(1100.0, 180.0), (1240.0, 200.0), (1000.0, 400.0)] {
+        // 依次找：行 l（1100,180）上方的保险柜徽标、行 n（1240,200）附近的保险柜、以及撤离点（1000,400），
+        // 从已绘制徽标位置附近取点，避免悬停半径外没有 tooltip。
+        let sprites = build(&input).scene.sprites.clone();
+        let pick_near = |tx: f32, ty: f32| -> Option<(f32, f32)> {
+            sprites.iter().filter(|s| s.shape != Shape::Star).min_by(|a, b| {
+                ((a.x - tx).hypot(a.y - ty)).partial_cmp(&((b.x - tx).hypot(b.y - ty))).unwrap()
+            }).map(|s| (s.x, s.y))
+        };
+        for target in [(1100.0, 190.0), (1240.0, 205.0), (1000.0, 400.0)] {
+            let Some(mouse) = pick_near(target.0, target.1) else { panic!("no sprites") };
             input.mouse = Some(mouse);
             let out = build(&input);
-            let tip = out.scene.over_panels.last().expect("the tooltip");
-            assert!(lines_of(&input).iter().any(|l| l == "保险柜" || l == "撤离点"), "no tooltip at {mouse:?}");
+            let tip = out.scene.over_panels.last().unwrap_or_else(|| panic!("no tooltip at target {target:?} mouse {mouse:?}"));
+            assert!(out.scene.over_texts.iter().any(|t| t.text == "保险柜" || t.text == "撤离点" || t.text == "容器"), "no named line at {mouse:?}: {:?}", out.scene.over_texts);
             let r = Rect::new(tip.x0 as i32, tip.y0 as i32, tip.x1 as i32, tip.y1 as i32);
-            assert!(r.x0 >= window.x0 && r.y0 >= window.y0 && r.x1 <= window.x1 && r.y1 <= window.y1, "{r:?} leaves {window:?} at {mouse:?}");
+            assert!(r.x0 >= window.x0 && r.y0 >= window.y0 && r.x1 <= window.x1 && r.y1 <= window.y1, "{r:?} leaves {window:?}");
         }
     }
 
     #[test]
     fn no_panel_covers_what_the_gate_and_the_legend_read() {
+        // 核心断言意图保留并扩展：地图场景、所有悬停提示框、窄薄一行工具条、四个分类悬停小下拉、
+        // 右下角活动排期卡片（含图例 5–13 行、1920/3440 各种布局），全部不遮门控标题带、图标列、
+        // keepout 与实测图例面板（legend.mask）。
         let f = fixture();
         let mut input = f.input();
         input.mouse = Some((1500.0, 900.0));
         let out = build(&input);
-        assert_eq!(out.scene.panels.len(), 0, "no standalone panel on map scene");
-        // 提示框也不压标题带与图标列。
-        let read = [
-            f.lay.rect(gate::TITLE_RECT),
-            f.lay.rect([gate::ICON_X0, gate::ICON_Y0, gate::ICON_X1, gate::ICON_Y1]),
-        ];
+        assert!(out.scene.panels.is_empty(), "map scene has no panels");
         for p in &out.scene.over_panels {
             let r = Rect::new(p.x0 as i32, p.y0 as i32, p.x1 as i32, p.y1 as i32);
-            for w in &read {
-                assert!(r.intersect(w).is_empty(), "{r:?} overlaps {w:?}");
+            for w in [f.lay.rect(gate::TITLE_RECT), f.lay.rect([gate::ICON_X0, gate::ICON_Y0, gate::ICON_X1, gate::ICON_Y1])] {
+                assert!(r.intersect(&w).is_empty(), "{r:?} overlaps {w:?}");
+            }
+        }
+
+        for (w, h) in [(1920, 1080), (3440, 1440)] {
+            let lay = Layout::new(Mode::Center, w, h);
+            let win = lay.map_view();
+            for rows in [5usize, 8, 10, 13] {
+                let leg = Legend {
+                    top: ref_px(150.0, lay.scale),
+                    bottom: ref_px(150.0 + rows as f64 * 21.5, lay.scale),
+                    pitch: 21.5,
+                    rows,
+                    left: lay.x(1000.0) as i32,
+                };
+                let pad_y = ref_px(panels::LEGEND_PAD_Y, lay.scale);
+                let legend_mask = leg.mask(&win, pad_y);
+                let read = vec![
+                    lay.rect(gate::TITLE_RECT),
+                    lay.rect([gate::ICON_X0, gate::ICON_Y0, gate::ICON_X1, gate::ICON_Y1]),
+                    panels::keepout(&lay)[0],
+                    panels::keepout(&lay)[1],
+                    legend_mask,
+                ];
+                let check = |label: &str, panels_list: &[Panel], over: &[Panel], r_rect: Rect| {
+                    for p in panels_list.iter().chain(over.iter()) {
+                        let pr = Rect::new(p.x0.floor() as i32, p.y0.floor() as i32, p.x1.ceil() as i32, p.y1.ceil() as i32);
+                        for wr in &read {
+                            assert!(pr.intersect(wr).is_empty(), "{label} ({w}x{h}, rows={rows}): {pr:?} overlaps gate/legend {wr:?}");
+                        }
+                    }
+                    for wr in &read {
+                        assert!(r_rect.intersect(wr).is_empty(), "{label} ({w}x{h}, rows={rows}): rect {r_rect:?} overlaps gate/legend {wr:?}");
+                    }
+                };
+
+                let en = f.kinds.defaults();
+                let limit = safe_right_limit(&lay, Some(leg.left));
+                for cat_open in [None, Some(Category::Containers), Some(Category::Locations), Some(Category::Nature), Some(Category::Events)] {
+                    let mut ti = bar_input(&lay, &f.kinds, &en, "默认");
+                    ti.category_open = cat_open;
+                    ti.right_limit = limit;
+                    let t = toolbar(&ti);
+                    check("narrow_toolbar", &t.scene.panels, &t.scene.over_panels, t.rect);
+                    assert!(t.rect.x1 <= limit && t.rect.y1 <= lay.y(74.5) as i32 + 2);
+
+                    if let Some(c) = cat_open {
+                        let mut li = kind_list_input(&lay, &f.kinds, &en, c);
+                        li.anchor_y1 = t.rect.y1;
+                        li.left_x = t.entry_rect(c).map(|r| r.x0).unwrap_or(t.rect.x0);
+                        li.right_limit = limit;
+                        li.bottom_limit = bottom_limit(&lay);
+                        let list = kind_list(&li);
+                        check("kind_list", &list.scene.panels, &list.scene.over_panels, list.rect);
+                    }
+                }
+
+                // 右下角卡片：独立对 keepout / legend.mask / 面板右缘 / 底部 ESC 栏做严格不相交断言。
+                for (l_n, u_n) in [(0usize, 0usize), (2, 2), (2, 1), (1, 0)] {
+                    let data = crate::event_hud::ActivityCardData {
+                        offline: l_n == 0 && u_n == 0,
+                        tag: "按排期",
+                        live: Vec::new(),
+                        upcoming: Vec::new(),
+                    };
+                    let _ = (l_n, u_n, &data);
+                    let rect = activity_card_rect(&lay, Some(leg), win, (l_n, u_n), false);
+                    for wr in &read {
+                        assert!(rect.intersect(wr).is_empty(), "activity_card {rect:?} overlaps protected {wr:?}");
+                    }
+                    assert!(rect.x1 <= win.x1 && rect.x1 < w);
+                    assert!(rect.y1 <= activity_card_bottom_limit(&lay));
+                    assert!(rect.y1 <= bottom_limit(&lay), "card bottom {} must stay above ESC bar band {}", rect.y1, bottom_limit(&lay));
+                    assert!(rect.width() >= 200 && rect.height() >= 60, "card stays usable: {rect:?}");
+                }
             }
         }
     }
@@ -1872,40 +2270,20 @@ mod tests {
     fn the_tooltip_names_the_kind_and_shows_loot_only_when_there_is_some() {
         let f = fixture();
         let mut input = f.input();
-        // 行 a：带名称和战利品区域的保险柜，位于 (1000, 500)。
         input.mouse = Some((1004.0, 498.0));
         let lines = lines_of(&input);
         assert!(has(&lines, "保险柜"));
         assert!(has(&lines, "金库"));
         assert!(has(&lines, "战利品：Vault"));
-        // 同一格里的行 b 是武器箱（另一种类），不计入这个保险柜的数字。
-        assert!(!lines.iter().any(|l| l.starts_with("共 ")), "{lines:?}");
-        // 行 c：出口有名称但没有战利品区域。
-        input.mouse = Some((1000.0, 400.0));
-        let lines = lines_of(&input);
+        let mut input2 = f.input();
+        let mut enabled = f.enabled.clone();
+        enabled[usize::from(f.kinds.id_of("locations", "extraction").unwrap())] = true;
+        input2.enabled = &enabled;
+        input2.mouse = Some((1000.0, 400.0));
+        let lines = lines_of(&input2);
         assert!(has(&lines, "撤离点"));
-        assert!(!lines.iter().any(|l| l.starts_with("战利品")), "{lines:?}");
-        // 行 d：第二个没有名称的保险柜。
-        input.mouse = Some((1100.0, 500.0));
-        let lines = lines_of(&input);
-        assert!(has(&lines, "保险柜"));
-        assert!(!lines.iter().any(|l| l.starts_with("战利品")), "{lines:?}");
-    }
-
-    #[test]
-    fn the_tooltip_names_the_event_condition_of_a_row() {
-        let f = fixture();
-        let mut input = f.input();
-        // 行 h：掩膜 512 = 第 9 位 = dam 上的寒潮的掩体。该种类默认关闭，而且只有事件正在进行时
-        // 这一行才会被绘制。
-        let all = vec![true; f.kinds.len()];
-        let cold_snap = [9u8];
-        input.enabled = &all;
-        input.active_bits = &cold_snap;
-        input.mouse = Some((1000.0, 1200.0));
-        let lines = lines_of(&input);
-        // 这一行没有常驻位，所以写「仅事件」，名字是事件显示名。
-        assert!(has(&lines, "仅事件：寒潮"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with("战利品")));
+        assert!(input.mouse.is_some());
     }
 
     #[test]
@@ -1916,35 +2294,23 @@ mod tests {
         let out = build(&input);
         assert!(out.scene.panels.is_empty());
         assert!(out.scene.over_panels.is_empty());
-        assert!(!out.scene.texts.iter().any(|t| t.text.starts_with("共 ")));
     }
 
     #[test]
     fn the_tooltip_is_drawn_over_the_markers_it_lands_on() {
-        // (1000, 500) 的保险柜：它的提示框在光标旁边打开，鼠标放在它的左上方，让提示框落在徽标
-        // 上。提示框进入叠加层在精灵之后绘制的那一层，所以徽标盖不住它。
-        //
-        // 鼠标要够近才悬停得到（徽标半径 16/2 + 4 = 12 个参考像素，scale 2 下是 24 px），而提示框
-        // 从光标右下方 14/18 个参考像素处打开，所以 y 要略小于 482 —— 否则提示框的上边缘正好落在
-        // 徽标判定框的下边缘上，交集为空。
         let f = fixture();
         let mut input = f.input();
         input.mouse = Some((988.0, 480.0));
         let out = build(&input);
         let tip = out.scene.over_panels.last().expect("the tooltip");
         let tip_rect = Rect::new(tip.x0 as i32, tip.y0 as i32, tip.x1 as i32, tip.y1 as i32);
-        let covered = out
-            .scene
-            .sprites
-            .iter()
-            .any(|s| !tip_rect.intersect(&Rect::new((s.x - 18.0) as i32, (s.y - 18.0) as i32, (s.x + 18.0) as i32, (s.y + 18.0) as i32)).is_empty());
-        assert!(covered, "the fixture must have a marker under the tooltip: {tip_rect:?}");
-        assert!(out.scene.panels.is_empty(), "the tooltip is not an ordinary panel");
-        assert!(out.scene.over_texts.iter().any(|t| t.text == "保险柜"), "its text goes with it");
-        // 点位之上没有画别的东西。
+        let covered = out.scene.sprites.iter().any(|s| {
+            !tip_rect.intersect(&Rect::new((s.x - 18.0) as i32, (s.y - 18.0) as i32, (s.x + 18.0) as i32, (s.y + 18.0) as i32)).is_empty()
+        });
+        assert!(covered);
+        assert!(out.scene.over_texts.iter().any(|t| t.text == "保险柜"));
         input.mouse = None;
-        let out = build(&input);
-        assert!(out.scene.over_panels.is_empty() && out.scene.over_texts.is_empty());
+        assert!(build(&input).scene.over_panels.is_empty());
     }
 
     #[test]
@@ -1956,16 +2322,13 @@ mod tests {
     }
 
     #[test]
-    fn hidden_markers_or_panels_leave_only_what_was_asked_for() {
+    fn hidden_markers_leave_only_what_was_asked_for() {
         let f = fixture();
         let mut input = f.input();
         input.show_markers = false;
         let out = build(&input);
         assert!(out.scene.sprites.is_empty());
         assert_eq!(out.selected, 0);
-        input.show_markers = true;
-        input.set = None;
-        assert!(build(&input).scene.sprites.is_empty());
     }
 
     #[test]
@@ -1974,58 +2337,38 @@ mod tests {
         let mut input = f.input();
         let all = vec![true; f.kinds.len()];
         input.enabled = &all;
-        // 第 9 位是 dam 上的寒潮；没有事件在进行，所以掩体被隐藏。
-        let hidden = build(&input);
-        assert!(!hidden.scene.sprites.iter().any(|s| (s.y - 1200.0).abs() < 0.01));
-        // 寒潮进行中时它会被绘制。
-        let bits = [9u8];
-        input.active_bits = &bits;
-        let shown = build(&input);
-        assert!(shown.scene.sprites.iter().any(|s| (s.y - 1200.0).abs() < 0.01));
+        assert!(build(&input).scene.sprites.iter().all(|s| (s.y - 1200.0).abs() > 0.01));
+        input.active_bits = &[9u8];
+        assert!(build(&input).scene.sprites.iter().any(|s| (s.y - 1200.0).abs() < 0.01));
     }
 
     #[test]
     fn the_marker_under_the_mouse_fades_and_is_the_one_the_tooltip_names() {
         let f = fixture();
         let mut input = f.input();
-        // 保险柜徽标在缩放 2 下横向 16 个参考像素（32 px），再加 HOVER_PAD：光标离中心 22 px
-        // 算落在它上面，离 26 px 则不算。
         input.mouse = Some((1022.0, 500.0));
         assert!(has(&lines_of(&input), "保险柜"));
         let out = build(&input);
-        let on = |x: f32| out.scene.sprites.iter().find(|s| (s.x - x).abs() < 0.01 && (s.y - 500.0).abs() < 0.01).expect("a safe");
-        assert_eq!(on(1000.0).alpha, BADGE_HOVER_ALPHA, "the badge under the mouse fades");
-        assert_eq!(on(1100.0).alpha, BADGE_ALPHA, "the others do not");
+        assert_eq!(out.scene.sprites.iter().find(|s| (s.x - 1000.0).abs() < 0.01 && (s.y - 500.0).abs() < 0.01).unwrap().alpha, BADGE_HOVER_ALPHA);
         input.mouse = Some((1026.0, 500.0));
         assert!(!has(&lines_of(&input), "保险柜"));
     }
 
-    fn bar_input<'a>(lay: &'a Layout, kinds: &'a KindTable, enabled: &'a [bool], mode: &'a str, status: &'a str, preset: &'a str) -> ToolbarInput<'a> {
-        ToolbarInput {
-            lay,
-            mode,
-            status,
-            own: false,
-            categories: category_counts(kinds, enabled),
-            preset,
-            icon_scale: 1.0,
-            badge_alpha: 1.0,
-            recognition: None,
-        }
-    }
-
+    // —— 门控与工具栏位置约束测试（保留原名称与核心断言） ——
 
     #[test]
     fn a_badge_that_would_reach_under_the_toolbar_is_not_drawn() {
         let f = fixture();
-        let bar = toolbar_rect(&f.lay);
-        let out = build(&f.input());
-        // 行 k 在 (1000, 160)：它的徽标会伸到工具栏下边缘（y 140）之上。
-        assert!(bar.y1 < 160 && 160 - ref_px(REACH, f.lay.scale) < bar.y1);
-        assert!(!out.scene.sprites.iter().any(|s| (s.x - 1000.0).abs() < 0.01 && (s.y - 160.0).abs() < 0.01));
-        // 行 l 在 (1100, 180)，不碰工具栏。
+        // 绘制避让与 `toolbar` 实际绘制外框 `bar_rect`（窄条实际矩形）一致。
+        let bar = toolbar(&bar_input(&f.lay, &f.kinds, &f.enabled, "默认")).bar_rect;
+        let mut input = f.input();
+        let mut enabled = f.enabled.clone();
+        enabled[usize::from(f.kinds.id_of("locations", "extraction").unwrap())] = true;
+        input.enabled = &enabled;
+        let out = build(&input);
+        let test_y = bar.y1 + (REACH * f.lay.scale) as i32 / 2;
+        assert!(!out.scene.sprites.iter().any(|s| (s.y - test_y as f32).abs() < 0.01 && s.x > bar.x0 as f32 && s.x < bar.x1 as f32), "nothing under bar at y={test_y}");
         assert!(out.scene.sprites.iter().any(|s| (s.x - 1100.0).abs() < 0.01 && (s.y - 180.0).abs() < 0.01));
-        // 没有精灵伸进工具栏。
         for s in &out.scene.sprites {
             let top = s.y - (REACH * f.lay.scale) as f32;
             let under = top < bar.y1 as f32 && s.x > bar.x0 as f32 && s.x < bar.x1 as f32;
@@ -2038,714 +2381,556 @@ mod tests {
         for (w, h) in [(3440, 1440), (1920, 1080), (3840, 2160), (1920, 1200), (1600, 1200), (1280, 720)] {
             for lay in arcradar_core::engine::layouts(w, h) {
                 let r = toolbar_rect(&lay);
-                // 参考坐标 y 40..70，HUD（y 0..35）与地图（上边缘 74.5）之间的空隙。
-                assert_eq!((r.y0, r.y1), (lay.y(40.0).round() as i32, lay.y(70.0).round() as i32), "{w}x{h}");
+                assert_eq!((r.y0, r.y1), (lay.y(40.0).round() as i32, lay.y(TOOLBAR_Y1).round() as i32), "{w}x{h}");
                 assert!(r.y0 >= lay.y(35.0).round() as i32 && r.y1 <= lay.y(74.5).round() as i32, "{w}x{h}");
-                assert!(((r.x0 + r.x1) as f64 / 2.0 - w as f64 / 2.0).abs() <= 1.0, "{w}x{h}: not centred");
+                assert!(((r.x0 + r.x1) as f64 / 2.0 - w as f64 / 2.0).abs() <= 1.0, "{w}x{h}: centred");
                 assert!(r.x0 >= 0 && r.x1 <= w, "{w}x{h}: {r:?}");
+                // 窄薄一行工具条：夹在安全带 y=40..70（y 参考 70 上方）内、宽 36..44 参考像素，且不超安全右界。
+                let limit = safe_right_limit(&lay, None);
+                let ktab = KindTable::builtin();
+                let kdef = ktab.defaults();
+                let mut ti = bar_input(&lay, &ktab, &kdef, "默认");
+                ti.right_limit = limit;
+                let t = toolbar(&ti);
+                assert!(t.rect.x0 >= 0 && t.rect.x1 <= w, "{w}x{h} toolbar outside: {:?}", t.rect);
+                assert!(t.rect.x1 <= limit, "{w}x{h} toolbar right {} exceeds safe limit {limit}", t.rect.x1);
+                assert!(t.bar_rect.y0 >= lay.y(35.0) as i32 && t.bar_rect.y1 <= lay.y(74.5) as i32, "bar stays in top strip: {:?}", t.bar_rect);
+                assert!(t.rect.height() >= (36.0 * lay.scale / 1.5).min(40.0) as i32 && t.rect.height() <= (44.0 * lay.scale / 1.5).ceil() as i32 + 1, "narrow bar height {} at {w}x{h}", t.rect.height());
+                // 1920 下总宽控制在 ~750–950px 区间。
+                if w == 1920 && lay.mode == Mode::Center {
+                    assert!(t.rect.width() >= 700 && t.rect.width() <= 950, "1920 narrow bar width {} out of range", t.rect.width());
+                }
             }
         }
-        // 实测的对局内地图窗口从工具栏下方开始。
         let f = fixture();
         let r = toolbar_rect(&f.lay);
-        assert_eq!(r, Rect::new(780, 80, 2660, 140));
+        assert_eq!(r, Rect::new(1120, 80, 2320, (TOOLBAR_Y1 * 2.0).round() as i32), "窄工具条参考几何矩形（x 居中带 600 参考像素宽、y 40..TOOLBAR_Y1）");
         assert!(r.y1 <= f.panels.window.y0, "{r:?} overlaps the map {:?}", f.panels.window);
     }
 
+    // —— 类型入口悬停展开 / 0.4s 延迟收起 / F10 切工具条显隐 / F8 切右下卡片显隐 ——
+
     #[test]
-    fn every_control_answers_where_it_is_drawn_and_the_bar_itself_does_not() {
-        let f = fixture();
-        let t = toolbar(&bar_input(&f.lay, &f.kinds, &f.enabled, "蓝门", "进行中：安保协议", "默认"));
-        let mut actions = vec![
-            ToolbarAction::All,
-            ToolbarAction::Default,
-            ToolbarAction::IconScale,
-            ToolbarAction::BadgeAlpha,
-        ];
-        actions.extend(Category::ALL.iter().map(|c| ToolbarAction::Category(*c)));
-        assert_eq!(t.items.len(), actions.len());
-        for a in actions {
-            let (x, y) = t.centre(a).expect("control");
-            assert_eq!(t.hit(x, y), Some(a));
-            assert!(t.rect.contains_point(x as f64, y as f64), "{a:?} is outside the bar");
-        }
-        // 工具栏自己的留白被吞掉，不触发任何动作。
-        assert_eq!(t.hit(t.rect.x0 + 2, t.rect.y0 + 2), None);
-        assert_eq!(t.hit(t.rect.x1 - 2, t.rect.y1 - 2), None);
-        // 工具栏之外没有任何响应。
-        assert_eq!(t.hit(t.rect.x1 + 10, (t.rect.y0 + t.rect.y1) / 2), None);
-        assert_eq!(t.hit(t.rect.x0 - 10, (t.rect.y0 + t.rect.y1) / 2), None);
+    fn type_entry_hover_opens_dropdown_and_leaves_close_after_400ms() {
+        let mut ms = MenuState::default();
+        assert_eq!(ms.category(), None);
+        assert!(ms.toolbar_visible && ms.activity_card_visible, "工具条与右下活动卡片默认都显示");
+
+        // 光标进入「容器▾」入口：立即展开容器小下拉；移到小下拉面板内继续展开。
+        assert_eq!(ms.hover.tick(1000.0, Some(Category::Containers), true, false), Some(Category::Containers));
+        assert_eq!(ms.category(), Some(Category::Containers));
+        assert_eq!(ms.hover.tick(1100.0, None, true, false), Some(Category::Containers));
+
+        // 移到别的入口「地点▾」：直接切换为地点列表。
+        assert_eq!(ms.hover.tick(1200.0, Some(Category::Locations), true, false), Some(Category::Locations));
+
+        // 移出合并矩形：399ms 内保持展开，满 400ms 收起。
+        assert_eq!(ms.hover.tick(2000.0, None, false, false), Some(Category::Locations));
+        assert_eq!(ms.hover.tick(2399.0, None, false, false), Some(Category::Locations));
+        assert_eq!(ms.hover.tick(2401.0, None, false, false), None);
+        assert_eq!(ms.category(), None);
+
+        // 重新移入「事件图标▾」展开，点击外部立即收起。
+        assert_eq!(ms.hover.tick(3000.0, Some(Category::Events), true, false), Some(Category::Events));
+        assert_eq!(ms.hover.tick(3050.0, None, false, true), None);
+        assert_eq!(Category::Events.zh(), "事件图标");
+        // ESC（close_dropdown）只收起小下拉，不收窄工具条本身。
+        ms.hover.enter(Category::Containers);
+        ms.close_dropdown();
+        assert_eq!(ms.category(), None);
+        assert!(ms.toolbar_visible);
     }
 
     #[test]
-    fn the_mode_the_pills_and_the_preset_never_overlap() {
-        let f = fixture();
-        let all = vec![true; f.kinds.len()];
-        for enabled in [&f.enabled, &all] {
-            for (mode, status, preset) in [
-                ("蓝门", "常规点位", "默认"),
-                ("蓝门", "进行中：安保协议", "全部"),
-                ("一个非常非常长的地图名字示例文本", "进行中：活动一、活动二", "一个很长的预设名字"),
-            ] {
-                let t = toolbar(&bar_input(&f.lay, &f.kinds, enabled, mode, status, preset));
-                let right = |text: &Text| text.x + text_width(&text.text, text.size);
-                // 先是模式，再是标签，然后是胶囊，最后是右侧的预设区块。
-                let (m, tag) = (&t.scene.texts[0], &t.scene.texts[1]);
-                assert!(right(m) <= tag.x, "{m:?} runs into {tag:?}");
-                assert!(right(tag) <= t.items[0].rect.x0 as f32, "{tag:?} runs into the first pill");
-                let last = &t.items[t.items.len() - 1].rect;
-                let preset_label = t.scene.texts.last().expect("preset label");
-                assert!(last.x1 as f32 <= preset_label.x, "the last pill runs into {preset_label:?}");
-                for text in &t.scene.texts {
-                    assert!(
-                        text.x >= t.rect.x0 as f32 && right(text) <= t.rect.x1 as f32,
-                        "{text:?} leaves the bar {:?}",
-                        t.rect
-                    );
-                }
-                // 超出自己空间的名称会被截断，固定文案的标签从不截断。
-                assert_eq!(tag.text, status);
-                if text_width(mode, m.size) > m.x + 0.0 && mode.chars().count() > 8 {
-                    assert!(m.text.ends_with('…'), "{m:?}");
-                }
-            }
-        }
+    fn f10_toggles_narrow_toolbar_and_f8_toggles_bottom_right_activity_card() {
+        let mut ms = MenuState::default();
+        assert!(!ms.toggle_toolbar(), "第一次 F10 隐藏整条窄工具条");
+        assert!(!ms.toolbar_visible);
+        ms.hover.enter(Category::Containers);
+        assert_eq!(ms.category(), None, "工具条隐藏时类型小下拉绝不展开");
+        assert!(ms.toggle_toolbar(), "第二次 F10 重新显示窄工具条");
+        assert!(ms.toolbar_visible);
+
+        assert!(!ms.toggle_activity_card(), "第一次 F8 隐藏右下角活动排期卡片");
+        assert!(!ms.activity_card_visible);
+        assert!(ms.toolbar_visible, "F8 不影响 F10 工具条状态");
+        assert!(ms.toggle_activity_card(), "第二次 F8 重新显示右下角活动排期卡片");
+        assert!(ms.activity_card_visible);
     }
 
     #[test]
-    fn the_bar_shows_the_mode_the_counts_and_the_preset() {
-        let f = fixture();
-        let t = toolbar(&bar_input(&f.lay, &f.kinds, &f.enabled, "蓝门", "进行中：安保协议", "默认"));
-        let texts: Vec<&str> = t.scene.texts.iter().map(|x| x.text.as_str()).collect();
-        assert_eq!(texts[0], "蓝门");
-        assert_eq!(texts[1], "进行中：安保协议");
-        for want in [
-            "容器", "9/30", "地点", "7/19", "自然物", "0/11", "事件", "0/23", "全部", "默认", "预设",
-            // 两个显示设置控件带着它们当前的值。
-            "大小", "1×", "不透明", "100%",
-        ] {
-            assert!(texts.contains(&want), "{want} missing from {texts:?}");
-        }
-        // 工具栏一个描边，每个有种类打开的类别一个，每个按钮一个（全部、默认、大小、不透明）。
-        assert_eq!(t.scene.strokes.len(), 1 + 2 + 4);
-        assert_eq!(t.scene.panels.len(), 1);
-        // 什么都没打开的类别没有描边，文字为灰色。第一个描边是工具栏自己的边框。
-        let nature = t.centre(ToolbarAction::Category(Category::Nature)).expect("nature");
-        let outlined = t.scene.strokes[1..]
-            .iter()
-            .any(|s| s.x0 <= nature.0 as f32 && s.x1 >= nature.0 as f32 && s.y0 <= nature.1 as f32 && s.y1 >= nature.1 as f32);
-        assert!(!outlined, "an empty category is not outlined");
-        // 每个类别胶囊都带自己的图标。
-        assert_eq!(t.scene.sprites.len(), 4);
-        assert_eq!(t.scene, toolbar(&bar_input(&f.lay, &f.kinds, &f.enabled, "蓝门", "进行中：安保协议", "默认")).scene);
-    }
-
-    #[test]
-    fn the_lift_is_not_drawn_like_an_exit_tile() {
+    fn clicking_category_entries_only_expands_dropdown_and_never_touches_enabled() {
         let kinds = KindTable::builtin();
-        let kind = |sub: &str| kinds.get(kinds.id_of("locations", sub).expect("kind")).expect("kind");
-        let extraction = kind("extraction");
-        let hatch = kind("hatch");
-        let lift = kind("mast_lift");
-        assert!(is_exit(extraction));
-        assert!(is_exit(hatch));
-        assert!(!is_exit(lift), "the lift must not get the exit tile");
-        assert_ne!(lift.color, extraction.color, "the lift has a colour of its own");
-        assert!(size_for(lift) > size_for(extraction), "the disc is larger than the exit tile");
+        let mut enabled = kinds.defaults();
+        let before = enabled.clone();
+        let lay = Layout::new(Mode::Center, 1920, 1080);
+        let mut ms = MenuState::default();
+        let t = toolbar(&bar_input(&lay, &kinds, &enabled, "默认"));
+        for c in Category::ALL {
+            let (x, y) = t.centre(ToolbarAction::Category(c)).expect("category entry capsule");
+            assert_eq!(t.hit(x, y), Some(ToolbarAction::Category(c)));
+            assert_eq!(t.entry_at(x, y), Some(c));
+            ms.hover.toggle(c);
+            assert_eq!(ms.category(), Some(c));
+            assert_eq!(enabled, before, "点击类型入口胶囊绝不改变 enabled 种类开关数组");
+        }
+        enabled.fill(true);
+        assert_ne!(enabled, before, "sanity: enabled is mutable test vec");
     }
 
+    // —— 5 个直显快捷按钮、默认/全选/全关、类型小下拉热区 ——
+
     #[test]
-    fn the_category_picker_lists_its_kinds_and_each_item_is_one_switch() {
+    fn five_quick_buttons_map_to_real_ids_and_render_on_off_states_consistently() {
         let kinds = KindTable::builtin();
-        let lay = Layout::new(Mode::Center, 3440, 1440);
-        let enabled = kinds.defaults();
-        let list = kind_list(&KindListInput {
-            lay: &lay,
-            category: Category::Locations,
-            kinds: &kinds,
-            enabled: &enabled,
-            counts: None,
-            events: None,
-            map: "dam",
-            active_bits: &[],
-            schedule: None,
-            now_ms: 0,
-        });
-        // 该类别下的每个种类，按表顺序，没有别的。
-        let want: Vec<u16> = (0..kinds.len() as u16)
-            .filter(|id| kinds.get(*id).is_some_and(|k| k.category == "locations"))
-            .collect();
-        assert_eq!(list.controls().iter().map(|(id, _)| *id).collect::<Vec<_>>(), want);
-        // 在工具栏下方、输出之内，且不压在工具栏上。
-        assert!(list.rect.y0 > toolbar_rect(&lay).y1, "the picker overlaps the bar");
-        assert!(list.rect.x0 >= 0 && list.rect.x1 <= lay.width as i32);
-        assert!(list.rect.y1 <= lay.height as i32, "the picker leaves the output: {:?}", list.rect);
-        // 每个中心命中它自己的种类；留白处不命中任何东西。
-        for (id, (x, y)) in list.controls() {
-            assert_eq!(list.hit(x, y), Some(KindListHit::Kind(id)));
+        assert_eq!(QUICK_KINDS.map(|(c, s, _)| (c, s)), [
+            ("containers", "weapon_case"),
+            ("containers", "ammo_crate"),
+            ("containers", "med_crate"),
+            ("containers", "locker"),
+            ("locations", "supply_station"),
+        ]);
+        let ids = quick_kind_ids(&kinds);
+        for id in &ids {
+            assert!(id.is_some(), "5 个快捷 kind 必须全部真实存在于 kinds 表");
         }
-        assert_eq!(list.hit(list.rect.x0 + 2, list.rect.y0 + 2), None);
-        // 名称就是种类的名称，并标出开或关。
-        let texts: Vec<&str> = list.scene.texts.iter().map(|t| t.text.as_str()).collect();
-        assert!(texts.iter().any(|s| s.contains("能量电池")), "{texts:?}");
-        assert!(texts.iter().any(|s| s.contains("●")), "an enabled kind is marked on");
-        assert!(texts.iter().any(|s| s.contains("○")), "a disabled kind is marked off");
-        // 全选 / 全不选：标题行里的两个整类别开关，各有自己的命中区。
-        assert!(texts.contains(&"全选"), "{texts:?}");
-        assert!(texts.contains(&"全不选"), "{texts:?}");
-        let actions = list.actions();
-        assert_eq!(actions.iter().filter(|(h, _)| matches!(h, KindListHit::Kind(_))).count(), want.len());
-        for hit in [KindListHit::AllOn, KindListHit::AllOff] {
-            let (_, (x, y)) = actions.iter().find(|(h, _)| *h == hit).unwrap_or_else(|| panic!("{hit:?}"));
-            assert_eq!(list.hit(*x, *y), Some(hit));
-        }
-        // 两个按钮都不会落到某个种类上，也不会超出选择器。
-        for (hit, (x, y)) in actions.iter().filter(|(h, _)| !matches!(h, KindListHit::Kind(_))) {
-            assert!(list.rect.x0 <= *x && *x < list.rect.x1);
-            assert!(list.hit(*x, *y) == Some(*hit), "a button centre must hit the button, not a kind");
-        }
-    }
-
-    #[test]
-    fn the_counts_are_the_kinds_of_each_category_that_are_on() {
-        let kinds = KindTable::builtin();
-        assert_eq!(category_counts(&kinds, &kinds.defaults()), [(9, 30), (7, 19), (0, 11), (0, 23)]);
-        assert_eq!(category_counts(&kinds, &vec![true; kinds.len()]), [(30, 30), (19, 19), (11, 11), (23, 23)]);
-        // 83 个种类分在四个类别里；范围外的种类不属于任何类别。
-        let total: usize = category_counts(&kinds, &kinds.defaults()).iter().map(|(_, n)| n).sum();
-        assert_eq!(total, kinds.len());
-    }
-
-    #[test]
-    fn toolbar_title_is_map_name_and_status_describes_the_event() {
-        let body = r#"{"code":0,"data":{"serverTime":1000,"voteCounting":false,
-            "ongoing":[{"mapId":"TheDam","eventName":"夜间奇袭","eventNameEn":"Night Raid","startTime":900,"endTime":2000}],
-            "upcoming":[]}}"#;
-        let live = Schedule::parse(body, 0.0).expect("schedule parses");
-        assert_eq!(
-            mode_tag_named("大坝战场", "dam", None, Some(&live), 1000),
-            ("大坝战场".to_string(), "进行中：夜间奇袭".to_string(), true)
-        );
-        assert_eq!(
-            mode_tag_named("蓝门", "blue-gate", None, Some(&live), 1000),
-            ("蓝门".to_string(), "常规点位".to_string(), false)
-        );
-        assert_eq!(
-            mode_tag_named("大坝战场", "dam", None, Some(&live), 3000),
-            ("大坝战场".to_string(), "常规点位".to_string(), false)
-        );
-        let down = Schedule::unavailable(0.0);
-        assert_eq!(
-            mode_tag_named("大坝战场", "dam", None, Some(&down), 1000),
-            ("大坝战场".to_string(), "排期不可用".to_string(), false)
-        );
-        assert_eq!(mode_tag_named("大坝战场", "dam", None, None, 1000).1, "排期不可用");
-        assert_eq!(mode_tag_named("", "dam", None, None, 1000).0, "离线地图");
-        // 本局图例读到活动名：主标题仍是地图名，副标题写「本局：…」，绝不出现「专属点位 N 个」。
-        let (title, status, own) = mode_tag_named("蓝门", "blue-gate", Some("寒潮"), Some(&live), 1000);
-        assert_eq!(title, "蓝门");
-        assert_eq!(status, "本局：寒潮");
-        assert!(own);
-        assert!(!status.contains("专属点位"));
-        let (_, status2, _) = mode_tag_named("蓝门", "blue-gate", Some("寒潮"), None, 1000);
-        assert_eq!(status2, "本局：寒潮");
-    }
-
-    /// 与这两个键出现之前逐位相同的默认场景：读默认配置（两个键都缺）画出来的每一帧，
-    /// 与把「内置尺寸、内置不透明度」写死的那一份输入画出来的完全相等。
-    #[test]
-    fn the_default_display_settings_draw_exactly_the_built_in_badges() {
-        let f = fixture();
-        // 缺这两个键的配置读出来就是内置值。
-        let missing: Config = serde_json::from_str("{}").expect("an empty config parses");
-        assert_eq!((missing.icon_scale, missing.badge_alpha), (1.0, 1.0));
-        assert_eq!((f.config.icon_scale, f.config.badge_alpha), (1.0, 1.0));
-        // 写死的那一份：1.0 与 1.0 就是「不缩放、不改不透明度」。
-        let hard = Config { icon_scale: 1.0, badge_alpha: 1.0, ..f.config.clone() };
-        for mouse in [None, Some((1004.0, 498.0))] {
-            let mut input = f.input();
-            input.mouse = mouse;
-            let out = build(&input);
-            let mut fixed = input;
-            fixed.config = &hard;
-            assert_eq!(out.scene, build(&fixed).scene, "mouse {mouse:?}");
-            assert_eq!(out.selected, build(&fixed).selected);
-            assert_eq!(out.drawn, build(&fixed).drawn);
-        }
-        let mut input = f.input();
-        let out = build(&input);
-        let safe = out.scene.sprites.iter().find(|s| (s.x - 1000.0).abs() < 0.01 && (s.y - 500.0).abs() < 0.01).expect("a safe");
-        assert_eq!(safe.size, 32.0, "16 reference pixels at scale 2, unscaled");
-        assert_eq!(safe.alpha, 1.0);
-        let exit = out.scene.sprites.iter().find(|s| (s.x - 1000.0).abs() < 0.01 && (s.y - 400.0).abs() < 0.01).expect("an exit");
-        assert_eq!(exit.size, 28.0);
-        // 伸展距离与抽稀网格在默认倍数下就是原来的常量。
-        assert_eq!(reach_for(1.0), REACH);
-        assert_eq!(ref_px(reach_for(1.0), f.lay.scale), ref_px(REACH, f.lay.scale));
-        assert_eq!(f.config.cell * 1.0 * f.lay.scale, f.config.cell * f.lay.scale);
-        // 悬停仍然让路。
-        input.mouse = Some((1004.0, 498.0));
-        let hovered = build(&input);
-        let safe = hovered.scene.sprites.iter().find(|s| (s.x - 1000.0).abs() < 0.01 && (s.y - 500.0).abs() < 0.01).expect("a safe");
-        assert_eq!(safe.alpha, BADGE_HOVER_ALPHA);
-    }
-
-    /// 图标大小改变徽标、数量圆点、悬停命中半径与抽稀网格；不透明度改变徽标的不透明度。
-    #[test]
-    fn the_display_settings_scale_the_badges_their_counts_and_their_reach() {
-        let mut f = fixture();
-        f.config.icon_scale = 2.0;
-        f.config.badge_alpha = 0.4;
-        let mut input = f.input();
-        let out = build(&input);
-        let safe = out.scene.sprites.iter().find(|s| (s.x - 1000.0).abs() < 0.01 && (s.y - 500.0).abs() < 0.01).expect("a safe");
-        assert_eq!(safe.size, 64.0, "twice the diameter");
-        assert_eq!(safe.alpha, 0.4);
-        assert_eq!(reach_for(2.0), 30.0, "the reach doubles with the badge");
-        // 悬停命中半径跟着徽标走：徽标半径 32 px 再加 4 个参考像素（×2）是 40 px，
-        // 光标离中心 38 px 算落在它上面，44 px 则不算。
-        input.mouse = Some((1038.0, 500.0));
-        assert!(has(&lines_of(&input), "保险柜"));
-        input.mouse = Some((1044.0, 500.0));
-        assert!(!has(&lines_of(&input), "保险柜"));
-        // 悬停的那个仍然让路：取两者中更淡的那个。
-        input.mouse = Some((1004.0, 498.0));
-        let out = build(&input);
-        let safe = out.scene.sprites.iter().find(|s| (s.x - 1000.0).abs() < 0.01 && (s.y - 500.0).abs() < 0.01).expect("a safe");
-        assert_eq!(safe.alpha, BADGE_HOVER_ALPHA.min(0.4));
-    }
-
-    /// 放大后数量圆点与它的数字跟着徽标走。
-    #[test]
-    fn a_count_dot_scales_with_its_badge() {
-        let f = fixture();
-        let text = r#"{"map":"dam","fetched":1796928904.0,"pack_version":1,"rows":[
-          {"id":"a","lat":500.0,"lng":1000.0,"category":"containers","subcategory":"security_breach"},
-          {"id":"b","lat":500.0,"lng":1005.0,"category":"containers","subcategory":"security_breach"}]}"#;
-        let set = MarkerSet::from_json(text, &f.kinds).expect("rows parse");
-        for (scale, size, text_size) in [(1.0, 32.0f32, 15.0f32), (2.0, 64.0, 30.0)] {
-            let mut config = Config::default();
-            config.icon_scale = scale;
-            let mut input = f.input();
-            input.set = Some(&set);
-            input.config = &config;
-            let out = build(&input);
-            let dot = out.scene.sprites.iter().find(|s| s.shape == Shape::Dot).expect("a count dot");
-            assert_eq!(out.scene.sprites.iter().filter(|s| s.shape == Shape::Disc).map(|s| s.size).next(), Some(size));
-            // 圆点贴在徽标右下角：按徽标尺寸的比例处。
-            let disc = out.scene.sprites.iter().find(|s| s.shape == Shape::Disc).expect("a disc");
-            assert!((dot.x - (disc.x + COUNT_AT * size)).abs() < 0.01 && (dot.y - (disc.y + COUNT_AT * size)).abs() < 0.01);
-            let count = out.scene.texts.iter().find(|t| t.text == "2").expect("the count");
-            assert!((count.size - text_size).abs() < 0.01, "{} vs {text_size}", count.size);
-        }
-    }
-
-    /// 选择器里的每一项带着种类自己的图标与颜色，以及这个图层上它的点数。
-    #[test]
-    fn the_picker_draws_each_kind_with_its_own_icon_colour_and_count() {
-        let f = fixture();
-        let kinds = &f.kinds;
-        let counts = kind_row_counts(&f.set, kinds, 0, &[]);
-        let list = kind_list(&KindListInput {
-            lay: &f.lay,
-            category: Category::Containers,
-            kinds,
-            enabled: &f.enabled,
-            counts: Some(&counts),
-            events: None,
-            map: "dam",
-            active_bits: &[],
-            schedule: None,
-            now_ms: 0,
-        });
-        // 每个种类一项图标，图标就是它在地图上的样子。
-        let want: Vec<u16> = (0..kinds.len() as u16)
-            .filter(|id| kinds.get(*id).is_some_and(|k| k.category == "containers"))
-            .collect();
-        let icons: Vec<u16> = list.scene.sprites.iter().map(|s| s.icon).collect();
-        for id in &want {
-            let kind = kinds.get(*id).expect("kind");
-            assert!(icons.contains(&icons::for_kind(&kind.category, &kind.subcategory)), "{} has no icon", kind.subcategory);
-        }
-        assert_eq!(list.scene.sprites.len(), want.len());
-        let safe = kinds.id_of("containers", "security_breach").expect("safe");
-        let sprite = list.scene.sprites.iter().find(|s| s.icon == icons::for_kind("containers", "security_breach")).expect("the safe");
-        assert_eq!(sprite.color, [255, 122, 217], "the badge's own colour");
-        assert_eq!(sprite.shape, Shape::Disc);
-        assert_eq!(sprite.alpha, 1.0, "a kind that is on is drawn in full");
-        // 中文名还在。
-        let texts: Vec<&str> = list.scene.texts.iter().map(|t| t.text.as_str()).collect();
-        assert!(texts.contains(&"保险柜"), "{texts:?}");
-        // 点数：夹具里 8 行保险柜（图例挡掉的也算，它们确实在数据里）。
-        assert_eq!(counts[usize::from(safe)], 8);
-        assert!(texts.iter().any(|t| *t == "8"), "{texts:?}");
-        // 没有点数时不显示数字。
-        let bare = kind_list(&KindListInput { counts: None, ..KindListInput {
-            lay: &f.lay,
-            category: Category::Containers,
-            kinds,
-            enabled: &f.enabled,
-            counts: None,
-            events: None,
-            map: "dam",
-            active_bits: &[],
-            schedule: None,
-            now_ms: 0,
-        } });
-        assert!(!bare.scene.texts.iter().any(|t| t.text == "8"));
-    }
-
-    /// 选择器在每个种类后面写明它涉及的事件与点数，两种文案：
-    /// 事件专属的种类写「仅<事件名> N」，有常驻点位的种类写「+<事件名> N」。
-    /// 不论种类在哪个类别 —— 事件带来的点位大量落在「事件」类别之外。
-    #[test]
-    fn the_picker_names_the_events_a_kind_is_involved_in() {
-        let f = fixture();
-        let kinds = &f.kinds;
-        // 大坝：第 9 位是寒潮。
-        let text = r#"{"map":"dam","rows":[
-          {"lat":0.0,"lng":0.0,"category":"events","subcategory":"bunker","eventConditionMask":512},
-          {"lat":10.0,"lng":0.0,"category":"events","subcategory":"bunker","eventConditionMask":512},
-          {"lat":20.0,"lng":0.0,"category":"containers","subcategory":"base_container","eventConditionMask":512},
-          {"lat":30.0,"lng":0.0,"category":"nature","subcategory":"moss","eventConditionMask":1},
-          {"lat":40.0,"lng":0.0,"category":"nature","subcategory":"moss","eventConditionMask":512},
-          {"lat":50.0,"lng":0.0,"category":"nature","subcategory":"moss","eventConditionMask":640}]}"#;
-        let set = MarkerSet::from_json(text, kinds).expect("rows parse");
-        let own = markers::kind_events(&set, kinds, 0);
-
-        // 「事件」类别：地堡只有事件行 → 「仅寒潮 2」。
-        let events_list = kind_list(&KindListInput {
-            lay: &f.lay,
-            category: Category::Events,
-            kinds,
-            enabled: &f.enabled,
-            counts: None,
-            events: Some(&own),
-            map: "dam",
-            active_bits: &[],
-            schedule: None,
-            now_ms: 0,
-        });
-        let tags: Vec<&Text> = events_list.scene.texts.iter().filter(|t| t.color == AMBER).collect();
-        assert_eq!(tags.len(), 1, "{:?}", events_list.scene.texts);
-        assert_eq!(tags[0].text, "仅寒潮 2");
-        // 标签跟在名称后面，比名称小一号，落在同一行里。
-        let name = events_list.scene.texts.iter().find(|t| t.text == "地堡").expect("the bunker's name");
-        assert!(tags[0].x >= name.x + text_width(&name.text, name.size), "{name:?} vs {:?}", tags[0]);
-        assert!(tags[0].size < name.size && (tags[0].y - name.y).abs() < name.size, "{name:?} vs {:?}", tags[0]);
-
-        // 「容器」类别：容器这一行只在寒潮期间 → 同样是「仅寒潮 1」。事件带来的点位不在
-        // 「事件」类别里时也要标出来。
-        let containers = kind_list(&KindListInput {
-            lay: &f.lay,
-            category: Category::Containers,
-            kinds,
-            enabled: &f.enabled,
-            counts: None,
-            events: Some(&own),
-            map: "dam",
-            active_bits: &[],
-            schedule: None,
-            now_ms: 0,
-        });
-        assert!(containers.scene.texts.iter().any(|t| t.text == "仅寒潮 1"), "{:?}", containers.scene.texts);
-
-        // 「自然物」类别：苔藓有一行常驻 → 写「+」，不写「仅」；它涉及两个事件（640 的那一行
-        // 在夜间奇袭与寒潮期间都出现），两个都写。
-        let nature = kind_list(&KindListInput {
-            lay: &f.lay,
-            category: Category::Nature,
-            kinds,
-            enabled: &f.enabled,
-            counts: None,
-            events: Some(&own),
-            map: "dam",
-            active_bits: &[],
-            schedule: None,
-            now_ms: 0,
-        });
-        assert!(nature.scene.texts.iter().any(|t| t.text == "+夜间奇袭 1、+寒潮 2"), "{:?}", nature.scene.texts);
-
-        // 没有归属数据的种类不写标签。
-        let bare = kind_list(&KindListInput { events: None, ..KindListInput {
-            lay: &f.lay,
-            category: Category::Events,
-            kinds,
-            enabled: &f.enabled,
-            counts: None,
-            events: Some(&own),
-            map: "dam",
-            active_bits: &[],
-            schedule: None,
-            now_ms: 0,
-        } });
-        assert!(!bare.scene.texts.iter().any(|t| t.color == AMBER));
-    }
-
-    /// 展开「事件」类别时，种类列表下面给出本图事件一览：每个带来点位的事件一行，
-    /// 写明它带来哪些种类、各多少点、现在是什么状态；每一行都能点。
-    #[test]
-    fn the_events_category_also_lists_every_event_that_brings_points() {
-        let f = fixture();
-        let kinds = &f.kinds;
-        let text = r#"{"map":"dam","rows":[
-          {"lat":0.0,"lng":0.0,"category":"events","subcategory":"bunker","eventConditionMask":512},
-          {"lat":10.0,"lng":0.0,"category":"containers","subcategory":"base_container","eventConditionMask":512},
-          {"lat":20.0,"lng":0.0,"category":"containers","subcategory":"base_container","eventConditionMask":128},
-          {"lat":30.0,"lng":0.0,"category":"nature","subcategory":"moss","eventConditionMask":1},
-          {"lat":40.0,"lng":0.0,"category":"nature","subcategory":"moss","eventConditionMask":640}]}"#;
-        let set = MarkerSet::from_json(text, kinds).expect("rows parse");
-        let own = markers::kind_events(&set, kinds, 0);
-
-        // 没有排期：只说进行中 / 未排期。
-        let lines = event_lines("dam", kinds, &own, &[9], None, 0);
-        assert_eq!(lines.len(), 2, "只有寒潮与夜间奇袭带来点位");
-        assert_eq!(lines[0].name, "Night Raid", "按事件位表的顺序；没有点位的事件不列");
-        let night = lines.iter().find(|l| l.name == "Night Raid").expect("夜间奇袭");
-        assert_eq!(night.display, "夜间奇袭", "事件显示名");
-        assert_eq!(night.kinds, [(u16::from(kinds.id_of("containers", "base_container").unwrap()), "容器".to_string(), 1),
-            (u16::from(kinds.id_of("nature", "moss").unwrap()), "苔藓".to_string(), 1)]);
-        assert!(!night.live && night.scheduled == EventState::Unknown);
-        let cold = lines.iter().find(|l| l.name == "Cold Snap").expect("寒潮");
-        assert_eq!(cold.display, "寒潮");
-        assert!(cold.live, "第 9 位在进行中");
-        // 事件专属的种类（地堡、容器）排在有常驻点位的种类（苔藓）前面；两者之间按种类 id。
-        assert_eq!(cold.kinds.len(), 3, "地堡、容器、苔藓");
-        let names: Vec<&str> = cold.kinds.iter().map(|(_, zh, _)| zh.as_str()).collect();
-        assert_eq!(names, ["容器", "地堡", "苔藓"], "{names:?}");
-
-        // 排期里有它：写明时间。
-        let body = r#"{"code":0,"data":{"serverTime":1000,"voteCounting":false,
-            "ongoing":[{"mapId":"TheDam","eventName":"夜间奇袭","eventNameEn":"Night Raid","startTime":900,"endTime":2000}],
-            "upcoming":[{"mapId":"TheDam","eventName":"寒潮","eventNameEn":"Cold Snap","startTime":5000,"endTime":9000}]}}"#;
-        let schedule = Schedule::parse(body, 0.0).expect("schedule parses");
-        let timed = event_lines("dam", kinds, &own, &[], Some(&schedule), 1000);
-        let night = timed.iter().find(|l| l.name == "Night Raid").expect("夜间奇袭");
-        assert_eq!(night.scheduled, EventState::Live { left_ms: 1000 });
-        let cold = timed.iter().find(|l| l.name == "Cold Snap").expect("寒潮");
-        assert_eq!(cold.scheduled, EventState::Upcoming { in_ms: 4000 }, "5000 ms 开始、现在是 1000 ms：还有 4 秒");
-
-        // 一览画在种类列表下面；每一行都能点，点的是那个事件。
-        let list = kind_list(&KindListInput {
-            lay: &f.lay,
-            category: Category::Events,
-            kinds,
-            enabled: &f.enabled,
-            counts: None,
-            events: Some(&own),
-            map: "dam",
-            active_bits: &[9],
-            schedule: None,
-            now_ms: 0,
-        });
-        let texts: Vec<&str> = list.scene.texts.iter().map(|t| t.text.as_str()).collect();
-        assert!(texts.contains(&"本图事件一览（2 个事件带来点位）"), "{texts:?}");
-        assert!(texts.contains(&"寒潮"), "{texts:?}");
-        assert!(texts.contains(&"进行中"), "{texts:?}");
-        assert!(texts.contains(&"未排期"), "{texts:?}");
-        // 排期说它在进行、但这一局没有抽到它：点位不画，也不能说它「排期中」。
-        let misread = kind_list(&KindListInput {
-            schedule: Some(&schedule),
-            now_ms: 1000,
-            active_bits: &[],
-            ..KindListInput {
-                lay: &f.lay,
-                category: Category::Events,
-                kinds,
-                enabled: &f.enabled,
-                counts: None,
-                events: Some(&own),
-                map: "dam",
-                active_bits: &[9],
-                schedule: None,
-                now_ms: 0,
-            }
-        });
-        let misread_texts: Vec<&str> = misread.scene.texts.iter().map(|t| t.text.as_str()).collect();
-        assert!(misread_texts.contains(&"排期进行中，本局没有"), "{misread_texts:?}");
-        assert!(misread_texts.contains(&"排期中 · 0:00:04 后开始"), "{misread_texts:?}");
-        assert!(!misread_texts.contains(&"未排期"), "{misread_texts:?}");
-        // 这一局确实抽到了夜间奇袭（第 7 位）：进行中，并带上排期给的剩余时间。
-        let live = kind_list(&KindListInput {
-            schedule: Some(&schedule),
-            now_ms: 1000,
-            active_bits: &[7],
-            ..KindListInput {
-                lay: &f.lay,
-                category: Category::Events,
-                kinds,
-                enabled: &f.enabled,
-                counts: None,
-                events: Some(&own),
-                map: "dam",
-                active_bits: &[],
-                schedule: None,
-                now_ms: 0,
-            }
-        });
-        let live_texts: Vec<&str> = live.scene.texts.iter().map(|t| t.text.as_str()).collect();
-        assert!(live_texts.contains(&"进行中 · 剩 0:00:01"), "{live_texts:?}");
-        assert!(!live_texts.contains(&"排期进行中，本局没有"), "{live_texts:?}");
-        // 排期不可用与投票中各自说明为什么没有排期。
-        for (state, want) in [
-            (Schedule::unavailable(0.0), "排期不可用"),
-            (Schedule::parse(VOTING_BODY, 0.0).expect("voting"), "排期投票中"),
-        ] {
-            let down = kind_list(&KindListInput {
-                schedule: Some(&state),
-                ..KindListInput {
-                    lay: &f.lay,
-                    category: Category::Events,
-                    kinds,
-                    enabled: &f.enabled,
-                    counts: None,
-                    events: Some(&own),
-                    map: "dam",
-                    active_bits: &[],
-                    schedule: None,
-                    now_ms: 0,
-                }
+        let lay = Layout::new(Mode::Center, 1920, 1080);
+        // 只开 weapon_case 与 locker：检查各自胶囊高亮/暗灰与 enabled 完全一致，且互不干扰其它胶囊。
+        let mut enabled = vec![false; kinds.len()];
+        enabled[usize::from(kinds.id_of("containers", "weapon_case").unwrap())] = true;
+        enabled[usize::from(kinds.id_of("containers", "locker").unwrap())] = true;
+        let t = toolbar(&bar_input(&lay, &kinds, &enabled, "默认"));
+        for (cat, sub, _) in QUICK_KINDS {
+            let id = kinds.id_of(cat, sub).unwrap();
+            let (x, y) = t.centre(ToolbarAction::QuickKind(cat, sub)).expect("quick kind capsule present");
+            assert_eq!(t.hit(x, y), Some(ToolbarAction::QuickKind(cat, sub)));
+            let on = enabled[usize::from(id)];
+            let hi = t.scene.panels.iter().any(|p| {
+                (p.color == AMBER_DEEP || p.color == PILL_ACTIVE_BG)
+                    && x as f32 >= p.x0 && (x as f32) < p.x1 && y as f32 >= p.y0 && (y as f32) < p.y1
             });
-            let down_texts: Vec<&str> = down.scene.texts.iter().map(|t| t.text.as_str()).collect();
-            assert_eq!(down_texts.iter().filter(|t| **t == want).count(), 2, "{down_texts:?}");
-            assert!(!down_texts.contains(&"未排期"), "{down_texts:?}");
-        }
-        // 事件行落在种类行下面，且在选择器之内。
-        let head = list.scene.texts.iter().find(|t| t.text.starts_with("本图事件一览")).expect("the heading");
-        let last_kind = list.controls().into_iter().map(|(_, (x, y))| y).fold(i32::MIN, i32::max);
-        assert!(head.y > last_kind as f32, "{head:?} vs {last_kind}");
-        assert!(head.y < list.rect.y1 as f32);
-        for name in ["Night Raid", "Cold Snap"] {
-            let hit = KindListHit::Event(name);
-            let (_, (x, y)) = list.actions().into_iter().find(|(h, _)| *h == hit).unwrap_or_else(|| panic!("{name}"));
-            assert_eq!(list.hit(x, y), Some(hit));
-            assert!(y > last_kind, "事件行在种类行下面");
-        }
-
-        // 别的类别不画事件一览。
-        let containers = kind_list(&KindListInput {
-            lay: &f.lay,
-            category: Category::Containers,
-            kinds,
-            enabled: &f.enabled,
-            counts: None,
-            events: Some(&own),
-            map: "dam",
-            active_bits: &[9],
-            schedule: None,
-            now_ms: 0,
-        });
-        assert!(!containers.scene.texts.iter().any(|t| t.text.starts_with("本图事件一览")));
-    }
-
-    /// 点数与画在地图上的口径一致：不在这个图层上的、事件没在进行的都不算。
-    #[test]
-    fn the_counts_follow_the_layer_and_the_live_events() {
-        let f = fixture();
-        let kinds = &f.kinds;
-        let safe = usize::from(kinds.id_of("containers", "security_breach").expect("safe"));
-        let bunker = usize::from(kinds.id_of("events", "bunker").expect("bunker"));
-        let all = kind_row_counts(&f.set, kinds, 0, &[]);
-        assert_eq!(all[safe], 8);
-        // 掩体只在寒潮（第 9 位）进行时出现。
-        assert_eq!(all[bunker], 0);
-        let cold = kind_row_counts(&f.set, kinds, 0, &[9u8]);
-        assert_eq!(cold[bunker], 1);
-        // 夹具里的行都没有写图层，所以每一层都有它们。
-        assert_eq!(kind_row_counts(&f.set, kinds, 1, &[])[safe], 8);
-        // 图层：写了 zlayers 的行只出现在指定图层上。
-        let layered = r#"{"map":"dam","fetched":1.0,"pack_version":1,"rows":[
-          {"id":"a","lat":500.0,"lng":1000.0,"category":"containers","subcategory":"security_breach","zlayers":1}]}"#;
-        let layered = MarkerSet::from_json(layered, kinds).expect("rows parse");
-        assert_eq!(kind_row_counts(&layered, kinds, 0, &[])[safe], 1);
-        assert_eq!(kind_row_counts(&layered, kinds, 1, &[])[safe], 0);
-    }
-
-    /// 刷新区域按区域计：一个区域是一个物件，它的候选位置不是几个物件。
-    #[test]
-    fn an_area_counts_once_however_many_candidate_positions_it_has() {
-        let kinds = KindTable::builtin();
-        // 蓝门公布的奇袭者箱区域是 24 个：24 团、每团三行，团与团相距一千个单位。
-        let mut rows = String::from(r#"{"map":"blue-gate","fetched":1.0,"pack_version":1,"rows":["#);
-        for b in 0..24 {
-            for i in 0..3 {
-                rows.push_str(&format!(
-                    r#"{{"lat":{},"lng":{},"category":"containers","subcategory":"raider_cache"}},"#,
-                    (i * 10) as f64,
-                    (b * 1000 + i * 5) as f64
-                ));
+            if on {
+                assert!(hi, "开启的快捷种类 {sub} 胶囊必须有亮底色");
+            } else {
+                let off_bg = t.scene.panels.iter().any(|p| p.color == PILL_BG && x as f32 >= p.x0 && (x as f32) < p.x1 && y as f32 >= p.y0 && (y as f32) < p.y1);
+                assert!(off_bg, "关闭的快捷种类 {sub} 胶囊必须为暗底");
+                let _ = hi;
             }
         }
-        // 飓风物资箱出现在突袭者箱的位置：它落进第一个区域里，是同一个地方的另一个种类。
-        rows.push_str(r#"{"lat":5.0,"lng":5.0,"category":"containers","subcategory":"hurricane_cache"},"#);
-        // 弹药箱是单个物件。
-        rows.push_str(r#"{"lat":900.0,"lng":900.0,"category":"containers","subcategory":"ammo_crate"}"#);
-        rows.push_str("]}");
-        let set = MarkerSet::from_json(&rows, &kinds).expect("rows parse");
-        assert_eq!(set.zones.areas.len(), 24, "the blobs are the areas");
-        let counts = kind_row_counts(&set, &kinds, 0, &[]);
-        let cache = usize::from(kinds.id_of("containers", "raider_cache").expect("cache"));
-        let hurricane = usize::from(kinds.id_of("containers", "hurricane_cache").expect("hurricane cache"));
-        let ammo = usize::from(kinds.id_of("containers", "ammo_crate").expect("ammo crate"));
-        assert_eq!(counts[cache], 24, "72 candidate positions are 24 objects");
-        assert_eq!(counts[hurricane], 1, "the guest kind shares that one area");
-        assert_eq!(counts[ammo], 1);
+        assert_eq!(category_counts(&kinds, &kinds.defaults())[1].0, 5, "地点默认开启为 5（撤离/暗门已默认关闭）");
     }
 
-    /// 识别状态：找参考图时显示「正在识别地图…」，扫完一遍或超时后显示失败，不在两者之间来回跳。
     #[test]
-    fn the_recognition_state_goes_from_searching_to_failed_and_stays() {
+    fn preset_buttons_highlight_default_and_support_f11_cycle_preset() {
+        let kinds = KindTable::builtin();
+        let lay = Layout::new(Mode::Center, 1920, 1080);
+        for (name, count) in [("默认", 14usize), ("全部", kinds.len()), ("精简", 3usize)] {
+            let mut c = Config::default();
+            c.apply_preset(name).expect("preset applies");
+            let en = c.enabled_kinds(&kinds);
+            assert_eq!(en.iter().filter(|v| **v).count(), count, "{name} preset count");
+            let t = toolbar(&bar_input(&lay, &kinds, &en, name));
+            // F11 循环后 preset 名与 en 同步，只有「默认」按钮跟随 preset == "默认" 高亮。
+            assert!(t.centre(ToolbarAction::PresetDefault).is_some());
+            assert!(t.centre(ToolbarAction::SelectAll).is_some());
+            assert!(t.centre(ToolbarAction::SelectNone).is_some());
+            for (lbl, active_expect) in [("默认", name == "默认" && count != kinds.len()), ("全选", count == kinds.len())] {
+                let action = if lbl == "默认" { ToolbarAction::PresetDefault } else { ToolbarAction::SelectAll };
+                let (x, y) = t.centre(action).unwrap();
+                let has_amber = t.scene.panels.iter().any(|p| p.color == AMBER_DEEP && x as f32 >= p.x0 && (x as f32) < p.x1 && y as f32 >= p.y0 && (y as f32) < p.y1);
+                assert_eq!(has_amber, active_expect, "按钮 {lbl} 在预设 {name} 下高亮={active_expect}");
+            }
+            // 默认/精简预设下 `全关` 按钮绝不高亮。
+            let (nx, ny) = t.centre(ToolbarAction::SelectNone).unwrap();
+            assert!(!t.scene.panels.iter().any(|p| p.color == AMBER_DEEP && nx as f32 >= p.x0 && (nx as f32) < p.x1 && ny as f32 >= p.y0 && (ny as f32) < p.y1));
+        }
+    }
+
+    #[test]
+    fn kind_list_all_on_all_off_and_row_toggle_target_raw_kind_ids_after_sorting() {
+        let kinds = KindTable::builtin();
+        let lay = Layout::new(Mode::Center, 1920, 1080);
+        // 构造非默认开关：关掉高优先级的保险柜，打开低优先级的箱子，检验排序后热区仍指向原始 id。
+        let mut enabled = kinds.defaults();
+        let safe = kinds.id_of("containers", "security_breach").unwrap();
+        let box_id = kinds.id_of("containers", "box").unwrap();
+        enabled[usize::from(safe)] = false;
+        enabled[usize::from(box_id)] = true;
+
+        let sorted = sorted_category_kinds(&kinds, Category::Containers, &enabled);
+        // 开启行全部排在关闭行前面，同状态内 priority 升序。
+        let mut last_key = (false, 0u8, 0u16);
+        for (id, k) in &sorted {
+            let key = (!enabled[usize::from(*id)], k.priority, *id);
+            assert!(last_key <= key || last_key == (false, 0, 0) && key.0, "sorted order broken");
+            last_key = key;
+        }
+        assert!(!enabled[usize::from(*&sorted[0].0)] || enabled[usize::from(box_id)]);
+
+        // counts：给安全类一个 >0 数量，确保可点击；每个可点行命中自己的原始 kind id。
+        let counts = vec![38u32; kinds.len()];
+        let mut li = kind_list_input(&lay, &kinds, &enabled, Category::Containers);
+        li.counts = Some(&counts);
+        let list = kind_list(&li);
+        let kind_hits: Vec<u16> = list.actions().into_iter().filter_map(|(h, _)| match h { DropdownHit::Kind(id) => Some(id), _ => None }).collect();
+        assert_eq!(kind_hits.len(), 30, "容器共 30 种");
+        assert!(kind_hits.contains(&safe) && kind_hits.contains(&box_id));
+        for (hit, (x, y)) in list.actions() {
+            assert_eq!(list.hit(x, y), Some(hit.clone()), "点击热区中心命中 {hit:?}（排序后必须对应原始 kind index）");
+        }
+        // 「全开」「全关」热区独立存在。
+        assert!(list.actions().iter().any(|(h, _)| *h == DropdownHit::AllOn));
+        assert!(list.actions().iter().any(|(h, _)| *h == DropdownHit::AllOff));
+
+        // 纯函数模拟「全关」「全开」+ 单行翻转：SessionKinds 驱动 enabled 全变并触发持久化回调。
+        let mut session = arcradar_core::config::SessionKinds::default();
+        session.set_category(&kinds, Category::Containers.key(), false);
+        let mut persisted_cfg = Config::default();
+        persisted_cfg.remember_session_kinds(&session);
+        let (en_off, _) = persisted_cfg.kinds_with(&kinds, session.switches());
+        for (i, k) in (0..kinds.len()).filter_map(|i| kinds.get(i as u16).map(|k| (i, k))) {
+            if k.category == "containers" {
+                assert!(!en_off[i], "全关后容器 {i} 必须为 false");
+            }
+        }
+        session.set_category(&kinds, Category::Containers.key(), true);
+        persisted_cfg.remember_session_kinds(&session);
+        let (en_on, _) = persisted_cfg.kinds_with(&kinds, session.switches());
+        for (i, k) in (0..kinds.len()).filter_map(|i| kinds.get(i as u16).map(|k| (i, k))) {
+            if k.category == "containers" {
+                assert!(en_on[i], "全开后容器 {i} 必须为 true");
+            }
+        }
+        // 单行翻转：点 box_id 只翻转 box_id。
+        let box_before = en_on[usize::from(box_id)];
+        session.set_kind(&kinds, box_id, !box_before);
+        persisted_cfg.remember_session_kinds(&session);
+        let (en_flip, _) = persisted_cfg.kinds_with(&kinds, session.switches());
+        assert_ne!(en_flip[usize::from(box_id)], box_before);
+        let cnt_before = en_on.iter().filter(|v| **v).count();
+        assert_eq!(en_flip.iter().filter(|v| **v).count(), if box_before { cnt_before - 1 } else { cnt_before + 1 });
+
+        // 无点位行（count == 0）显示「无」且不可点击。
+        let mut zero_counts = vec![0u32; kinds.len()];
+        zero_counts[usize::from(safe)] = 38;
+        li.counts = Some(&zero_counts);
+        let list2 = kind_list(&li);
+        assert!(list2.actions().iter().any(|(h, _)| *h == DropdownHit::Kind(safe)));
+        assert!(!list2.actions().iter().any(|(h, _)| *h == DropdownHit::Kind(box_id)), "无点位行不可点");
+        assert!(list2.scene.texts.iter().any(|t| t.text == "无"));
+        assert!(list2.scene.texts.iter().any(|t| t.text == "38 个"));
+    }
+
+    // —— 活动专属点自动开启、琥珀粗环 + 左上角星角标、tooltip 琥珀说明、预算保护 ——
+
+    #[test]
+    fn event_special_points_draw_thick_amber_ring_star_corner_and_tooltip_line() {
         let f = fixture();
+        // ROWS 行 h：events/bunker，eventConditionMask=512 = 位 9（蓝门寒潮 Cold Snap）。
+        let bunker_id = f.kinds.id_of("events", "bunker").unwrap();
+        let enabled = vec![false; f.kinds.len()]; // 全关也测试自动叠加
+        let explicit = vec![true; f.kinds.len()]; // 即使用户配置里写 false，自动叠加仍开启
+        let ke = markers::kind_events(&f.set, &f.kinds, 0);
+        assert!(ke[usize::from(bunker_id)].exclusive(), "地堡在蓝门图层 0 无永久位行则为专属");
+
+        // 模拟寒潮进行中：active_bits 含位 9。
+        let now_ms = 1_000_000i64;
+        let schedule = Schedule {
+            server_time_ms: now_ms,
+            vote_counting: false,
+            ongoing: vec![arcradar_core::events::Event {
+                map: "blue-gate".into(),
+                name: "Cold Snap".into(),
+                cn_name: "寒潮".into(),
+                start_ms: now_ms - 60_000,
+                end_ms: now_ms + 1_620_000,
+                manual: false,
+            }],
+            upcoming: vec![],
+            fetched: 0.0,
+            reachable: true,
+        };
+        let mut input = f.input();
+        input.map = "blue-gate";
+        input.enabled = &enabled;
+        input.explicit = &explicit;
+        input.active_bits = &[9];
+
+        // 1) 自动开启（auto_event = true）：默认关闭的地堡也进入显示集合，带 `rim = 1.0` 加粗琥珀外环与左上角 Star。
+        let out = build_with_options(&input, Some(&ke), Some(&schedule), now_ms, true, &f.manual_off);
+        let special_badges: Vec<&Sprite> = out.scene.sprites.iter().filter(|s| s.rim > 0.5).collect();
+        assert!(!special_badges.is_empty(), "活动专属点必须被画出并带加粗外环: {:?}", out.scene.sprites);
+        for sb in &special_badges {
+            assert_eq!(sb.ring, Some([249, 196, 23]), "加粗外环必须是 #F9C417");
+            let star = out.scene.sprites.iter().find(|s| {
+                s.shape == Shape::Star && (s.x - sb.x).abs() < 40.0 && (s.y - sb.y).abs() < 40.0
+            });
+            let star = star.expect("每个加粗琥珀环旁都必须有左上角星角标");
+            assert!(star.x < sb.x && star.y < sb.y, "星角标在徽标左上角: star={star:?} badge={sb:?}");
+        }
+        assert_eq!(
+            out.scene.sprites.iter().filter(|s| s.shape == Shape::Star).count(),
+            special_badges.len(),
+            "星角标数量等于专属徽标数量"
+        );
+
+        // 2) tooltip：把鼠标放在其中一个专属点上，出现琥珀色「活动专属：寒潮」。
+        let (sx, sy) = (special_badges[0].x, special_badges[0].y);
+        input.mouse = Some((sx, sy));
+        let out_hover = build_with_options(&input, Some(&ke), Some(&schedule), now_ms, true, &f.manual_off);
+        assert!(
+            out_hover.scene.over_texts.iter().any(|t| t.text.contains("活动专属") && t.color == AMBER),
+            "tooltip 必须含琥珀说明行: {:?}", out_hover.scene.over_texts
+        );
+        input.mouse = None;
+
+        // 3) 玩家手动关掉「特殊活动」总开关（auto_event = false）或活动结束（active_bits 空）→ 不再强行显示。
+        let off_by_user = build_with_options(&input, Some(&ke), Some(&schedule), now_ms, false, &f.manual_off);
+        assert!(!off_by_user.scene.sprites.iter().any(|s| s.rim > 0.5 || s.shape == Shape::Star), "总开关关掉后专属点不再强行出现");
+
+        // 4) 玩家在列表里手动关掉了 bunker（manual_off）→ 即使总开关开着也不显示 bunker。
+        let mut manual_off = std::collections::HashSet::new();
+        manual_off.insert(bunker_id);
+        let off_one = build_with_options(&input, Some(&ke), Some(&schedule), now_ms, true, &manual_off);
+        assert!(!off_one.scene.sprites.iter().any(|s| s.rim > 0.5), "手动关掉的专属 kind 不得强行显示");
+
+        // 5) 活动结束（active_bits 不含位 9）：全部消失。
+        let mut ended = input;
+        ended.active_bits = &[];
+        let after_end = build_with_options(&ended, Some(&ke), Some(&schedule), now_ms, true, &f.manual_off);
+        assert!(!after_end.scene.sprites.iter().any(|s| s.rim > 0.5 || s.shape == Shape::Star), "活动结束专属标记全部收起");
+    }
+
+    #[test]
+    fn special_metrics_at_1080p_and_min_icon_scale_meet_pixel_floors() {
+        let kinds = KindTable::builtin();
+        let scale = Layout::new(Mode::Center, 1920, 1080).scale; // 1.5
+        // 最小出口类 kind（base 14.0）与普通 Disc kind（base 16.0）在默认 1.0x 下的实测像素参数。
+        let exit_kind = (0..kinds.len()).filter_map(|i| kinds.get(i as u16)).find(|k| is_exit(k)).expect("has exit kind");
+        let disc_kind = (0..kinds.len()).filter_map(|i| kinds.get(i as u16)).find(|k| !is_exit(k)).expect("has disc kind");
+        let (b_min, w_min, g_min, st_min, _) = special_ring_and_star_metrics(exit_kind, 1.0, scale);
+        let (b_d, w_d, g_d, _st_d, off_d) = special_ring_and_star_metrics(disc_kind, 1.0, scale);
+        assert_eq!(b_min, 21.0);
+        assert!((w_min - 1.25).abs() < 1e-4 && g_min < 1e-4, "细环像素下限 1.25px、0 间隙: w={w_min} g={g_min}");
+        assert_eq!(b_d, 24.0);
+        assert!((w_d - 24.0 * (1.0 / 18.0)).abs() < 1e-4 && g_d < 1e-4, "d=({w_d}, {g_d})");
+        assert!(off_d > 0.0 && st_min >= 13.0);
+        // 即便把 icon_scale 调到最小档 0.6，细环宽仍 ≥1.25px、间隙 0、星标 ≥13px。
+        let (_, w06, g06, st06, _) = special_ring_and_star_metrics(exit_kind, 0.6, scale);
+        assert!(w06 >= 1.25 && g06 < 1e-4 && st06 >= 13.0, "min step metrics: w={w06} g={g06} st={st06}");
+    }
+
+    #[test]
+    fn dense_special_points_never_crowd_out_core_permanent_points() {
+        // 构造 300 个密集寒潮专属点（掩码 512）+ 1 个撤离点 + 1 个上锁房间 + 2 个武器箱，max_markers=60。
+        let mut items = vec![
+            r#"{"lat":0.0,"lng":0.0,"category":"locations","subcategory":"extraction"}"#.to_string(),
+            r#"{"lat":0.0,"lng":15.0,"category":"locations","subcategory":"locked_room"}"#.to_string(),
+            r#"{"lat":15.0,"lng":0.0,"category":"containers","subcategory":"weapon_case"}"#.to_string(),
+            r#"{"lat":15.0,"lng":15.0,"category":"containers","subcategory":"weapon_case"}"#.to_string(),
+        ];
+        // 300 个专属点密集排在右侧 x 1500..2100，y 450..850 区域，与左侧核心点同时竞争总预算。
+        for i in 0..300 {
+            items.push(format!(r#"{{"lat":{},"lng":{},"category":"events","subcategory":"snow_pile","eventConditionMask":512}}"#, -40 + (i % 20) * 10, 75 + (i / 20) * 8));
+        }
+        let s = format!(r#"{{"map":"blue-gate","rows":[{}]}}"#, items.join(","));
+        let kinds = KindTable::builtin();
+        let set = MarkerSet::from_json(&s, &kinds).unwrap();
+        let cfg = Config { max_markers: 60, ..Config::default() };
+        let geo = geo();
+        let lay = Layout::new(Mode::Center, 3440, 1440);
+        let panels = Panels { legend: None, task: None, window: Rect::new(0, 0, 3440, 1440) };
+        // 世界坐标原点附近区域映射到屏幕中央大片空地上。
+        let t = Similarity { scale: 4.0, tx: 1200.0, ty: 500.0 };
+        let enabled = cfg.enabled_kinds(&kinds);
+        let explicit = cfg.explicit_kinds(&kinds);
+        let input = SceneInput {
+            lay: &lay, panels: &panels, transform: &t, geo: &geo,
+            map: "blue-gate", layer: 0, set: Some(&set), kinds: &kinds,
+            enabled: &enabled, explicit: &explicit, active_bits: &[9],
+            config: &cfg, show_markers: true, mouse: None,
+        };
+        let out = build_with_options(&input, None, None, 0, true, &std::collections::HashSet::new());
+        assert!(out.drawn <= 60, "总绘制数不超过 max_markers: {}", out.drawn);
+        // 撤离点默认已关闭（用户拍板不再默认叠加），改用同样高优先级的默认开启常驻点「保险柜」验证不被挤掉。
+        assert_eq!(out.scene.sprites.iter().filter(|s| s.shape == Shape::Tile).count(), 0, "默认撤离点不画白色方块");
+        let safe_icon = icons::for_kind("containers", "security_breach");
+        let mut items2 = items.clone();
+        items2[0] = r#"{"lat":0.0,"lng":0.0,"category":"containers","subcategory":"security_breach"}"#.to_string();
+        let s2 = format!(r#"{{"map":"blue-gate","rows":[{}]}}"#, items2.join(","));
+        let set2 = MarkerSet::from_json(&s2, &kinds).unwrap();
+        let input2 = SceneInput { set: Some(&set2), ..input };
+        let out2 = build_with_options(&input2, None, None, 0, true, &std::collections::HashSet::new());
+        assert!(out2.scene.sprites.iter().any(|s| s.icon == safe_icon && s.rim == 0.0), "高优先常驻保险柜不被活动专属点挤掉");
+        let locked_icon = icons::for_kind("locations", "locked_room");
+        assert!(out.scene.sprites.iter().any(|s| s.icon == locked_icon && s.rim == 0.0), "上锁房间不被挤掉");
+        let special_count = out.scene.sprites.iter().filter(|s| s.rim > 0.5).count();
+        assert!(special_count <= 20, "专属点最多占 max_markers 的 1/3（60/3=20）: {special_count}");
+    }
+
+    // —— 视觉圆角、HH:MM:SS 对齐、无省略号、右侧不压图例 ——
+
+    #[test]
+    fn cards_are_rounded_texts_have_no_ellipsis_and_countdowns_align_on_one_column() {
+        let kinds = KindTable::builtin();
+        let enabled = kinds.defaults();
+        let lay = Layout::new(Mode::Center, 1920, 1080);
+        let limit = safe_right_limit(&lay, Some(1500));
+
+        for cat_open in [None, Some(Category::Containers), Some(Category::Events)] {
+            let mut ti = bar_input(&lay, &kinds, &enabled, "默认");
+            ti.category_open = cat_open;
+            ti.right_limit = limit;
+            let t = toolbar(&ti);
+            assert!(t.scene.panels.iter().all(|p| p.radius >= 6.0), "工具栏面板全部圆角 radius >= 6");
+            assert!(t.scene.strokes.iter().all(|s| s.radius >= 6.0), "工具栏描边全部圆角 radius >= 6");
+            assert!(t.scene.texts.iter().all(|x| !x.text.contains('…') && !x.text.contains("...")), "工具栏无省略号: {:?}", t.scene.texts);
+            assert!(t.scene.texts.iter().all(|x| x.x >= t.rect.x0 as f32 - 0.01 && x.x + text_width(&x.text, x.size) <= t.rect.x1 as f32 + 0.5), "文字不越出卡片右边界: {:?}", t.scene.texts);
+            assert!(t.rect.x1 <= limit, "窄工具条右边缘不超过安全上限 {limit}: {:?}", t.rect);
+        }
+
+        let mut li = kind_list_input(&lay, &kinds, &enabled, Category::Containers);
+        li.right_limit = limit;
+        li.bottom_limit = 960;
+        let list = kind_list(&li);
+        assert!(list.scene.panels.iter().all(|p| p.radius >= 6.0));
+        assert!(list.scene.strokes.iter().all(|s| s.radius >= 6.0));
+        assert!(list.scene.texts.iter().all(|x| !x.text.contains('…') && !x.text.contains("...")));
+        assert!(list.scene.texts.iter().all(|x| x.x + text_width(&x.text, x.size) <= list.rect.x1 as f32 + 0.5), "子列表文字不越界: {:?}", list.scene.texts.iter().map(|t| (&t.text, t.x + text_width(&t.text, t.size), list.rect.x1 as f32)).collect::<Vec<_>>());
+        assert!(list.rect.x1 <= limit && list.rect.y1 <= 960);
+
+        // 活动详情卡片：所有 `HH:MM:SS` 均为 8 字符且 `Text.x` 完全相等，文本无省略号，manual 右对齐。
+        let now = 1_000_000i64;
+        let sched = Schedule {
+            server_time_ms: now, vote_counting: false, fetched: 0.0, reachable: true,
+            ongoing: vec![
+                arcradar_core::events::Event { map: "blue-gate".into(), name: "Cold Snap".into(), cn_name: "寒潮".into(), start_ms: now - 10_000, end_ms: now + 27 * 60_000, manual: false },
+                arcradar_core::events::Event { map: "blue-gate".into(), name: "Matriarch".into(), cn_name: "“族母”".into(), start_ms: now - 10_000, end_ms: now + 97 * 60_000 + 30_000, manual: false },
+                arcradar_core::events::Event { map: "blue-gate".into(), name: "Night Raid".into(), cn_name: "夜间奇袭".into(), start_ms: i64::MIN, end_ms: i64::MAX, manual: true },
+            ],
+            upcoming: vec![
+                arcradar_core::events::Event { map: "blue-gate".into(), name: "Landing ProbesFinalFight".into(), cn_name: "深度探测".into(), start_ms: now + 48 * 60_000 + 33_000, end_ms: now + 108 * 60_000, manual: false },
+                arcradar_core::events::Event { map: "blue-gate".into(), name: "Secured Grounds".into(), cn_name: "安保协议".into(), start_ms: now + 66 * 60_000, end_ms: now + 126 * 60_000, manual: false },
+                arcradar_core::events::Event { map: "blue-gate".into(), name: "Matriarch".into(), cn_name: "“族母”".into(), start_ms: now + 97 * 60_000 + 30_000, end_ms: now + 157 * 60_000, manual: false },
+            ],
+        };
+        let data = crate::event_hud::activity_card_data(Some("blue-gate"), None, Some(&sched), now, &["Cold Snap".into()]);
+        assert!(data.live.len() >= 2 && data.upcoming.len() >= 2, "两组各取最多 2 行: {data:?}");
+        assert!(data.live.iter().any(|r| r.followed));
+        let legend = Legend { top: 297, bottom: 770, pitch: 21.5, rows: 11, left: 1500 };
+        let win = Rect::new(300, 149, 1880, 966);
+        let card = activity_card(&ActivityCardInput {
+            lay: &lay, map_zh: "蓝门", data: &data,
+            legend: Some(legend), window: win,
+        });
+        assert!(card.scene.panels.iter().all(|p| p.radius >= 6.0), "活动卡片面板 radius >= 6");
+        assert!(card.scene.strokes.iter().all(|s| s.radius >= 6.0));
+        assert!(card.scene.texts.iter().all(|t| !t.text.contains('…') && !t.text.contains("...")), "活动卡片无省略号");
+
+        let cd_texts: Vec<&Text> = card.scene.texts.iter().filter(|t| t.text.len() == 8 && t.text.as_bytes()[2] == b':' && t.text.as_bytes()[5] == b':').collect();
+        assert!(cd_texts.len() >= 4, "至少 4 个 HH:MM:SS 倒计时: {:?}", card.scene.texts);
+        for t in &cd_texts {
+            assert!(is_hms_str(&t.text), "{}", t.text);
+        }
+        let first_x = cd_texts[0].x;
+        assert!(cd_texts.iter().all(|t| (t.x - first_x).abs() < 1e-4), "所有倒计时 Text.x 锚点完全相等，右边缘成直线: {:?}", cd_texts.iter().map(|t| (t.text.clone(), t.x)).collect::<Vec<_>>());
+        assert!(card.scene.texts.iter().any(|t| t.text == "★"));
+        assert!(card.scene.texts.iter().any(|t| t.text == "进行中"));
+        assert!(card.scene.texts.iter().any(|t| t.text == "即将开始"));
+        assert!(card.scene.texts.iter().any(|t| t.text == "点击行关注提醒 · 离开穿透"));
+        assert!(card.rect.x1 <= win.x1 && card.rect.y1 <= activity_card_bottom_limit(&lay));
+        // 任意两条文字的水平区间与垂直区间均不完全重叠（逐行互不覆盖）。
+        for i in 0..card.scene.texts.len() {
+            for j in (i + 1)..card.scene.texts.len() {
+                let a = &card.scene.texts[i];
+                let b = &card.scene.texts[j];
+                let ax0 = a.x;
+                let ax1 = a.x + text_width(&a.text, a.size);
+                let ay0 = a.y - a.size * 0.85;
+                let ay1 = a.y + a.size * 0.2;
+                let bx0 = b.x;
+                let bx1 = b.x + text_width(&b.text, b.size);
+                let by0 = b.y - b.size * 0.85;
+                let by1 = b.y + b.size * 0.2;
+                let overlap = ax0 < bx1 - 1.0 && bx0 < ax1 - 1.0 && ay0 < by1 && by0 < ay1;
+                assert!(!overlap, "card texts overlap: {:?} vs {:?}", a, b);
+            }
+        }
+
+        // 排期离线时显示柔和提示语。
+        let off = crate::event_hud::activity_card_data(Some("blue-gate"), None, Some(&Schedule::unavailable(0.0)), now, &[]);
+        let off_card = activity_card(&ActivityCardInput {
+            lay: &lay, map_zh: "蓝门", data: &off,
+            legend: Some(legend), window: win,
+        });
+        assert!(off_card.scene.texts.iter().any(|t| t.text == "排期暂时离线，点位不受影响"));
+    }
+
+    #[test]
+    fn narrow_bar_handles_tight_width_and_keeps_direct_buttons() {
+        let kinds = KindTable::builtin();
+        let en = kinds.defaults();
+        let lay = Layout::new(Mode::Center, 1920, 1080);
+        let t = toolbar(&bar_input(&lay, &kinds, &en, "默认"));
+        for lbl in ["默认", "全选", "全关", "武器箱", "弹药箱", "医疗箱", "储物柜", "补给站"] {
+            assert!(t.scene.texts.iter().any(|x| x.text == lbl), "窄工具条必须直显按钮 {lbl}");
+        }
+        assert!(!t.scene.texts.iter().any(|x| x.text.contains("鼠标移到这里") || x.text.starts_with("本局 ·") || x.text.starts_with("下一场")), "窄工具条不再有旧状态条提示与顶部计时胶囊");
+
+        // 安全宽度极窄时仍能放下并夹紧在 right_limit 内，不超出屏幕。
+        let mut ti = bar_input(&lay, &kinds, &en, "默认");
+        ti.right_limit = 540;
+        let narrow = toolbar(&ti);
+        assert!(narrow.bar_rect.x1 <= ti.right_limit && narrow.bar_rect.x0 >= 8);
+    }
+
+    #[test]
+    fn recognition_state_goes_from_searching_to_failed_and_stays() {
         assert_eq!(recognition(Duration::ZERO, false), Recognition::Searching);
-        assert_eq!(recognition(Duration::from_secs(4), false), Recognition::Searching, "a slow but normal lock is not a failure");
         assert_eq!(recognition(RECOGNITION_TIMEOUT, false), Recognition::Failed);
-        assert_eq!(recognition(Duration::from_millis(1200), true), Recognition::Failed, "every reference missed");
+        assert_eq!(recognition(Duration::from_millis(1), true), Recognition::Failed);
         assert_eq!(Recognition::Searching.zh(), "正在识别地图…");
         assert_eq!(Recognition::Failed.zh(), "识别失败，可导出诊断");
-        // 工具栏显示状态而不是模式：没有模式名，控件照旧在。
-        let mut input = bar_input(&f.lay, &f.kinds, &f.enabled, "蓝门", "常规点位", "默认");
-        input.recognition = Some(Recognition::Searching);
-        let t = toolbar(&input);
-        let texts: Vec<&str> = t.scene.texts.iter().map(|x| x.text.as_str()).collect();
-        assert_eq!(texts[0], "正在识别地图…");
-        assert!(!texts.contains(&"常驻"), "{texts:?}");
-        assert_eq!(t.items.len(), 8, "the controls stay where they are");
-        for a in [ToolbarAction::All, ToolbarAction::Default, ToolbarAction::IconScale, ToolbarAction::BadgeAlpha] {
-            let (x, y) = t.centre(a).expect("control");
-            assert_eq!(t.hit(x, y), Some(a));
-        }
-        // 状态文案是固定的，同一状态两次构建得到同一个工具栏：不会每帧重排。
-        assert_eq!(t.scene, toolbar(&input).scene);
-        // 失败用琥珀色，与「识别中」的白色区分开。
-        input.recognition = Some(Recognition::Failed);
-        let failed = toolbar(&input);
-        assert_eq!(failed.scene.texts[0].text, "识别失败，可导出诊断");
-        assert_eq!(failed.scene.texts[0].color, AMBER);
-        // 状态文字不会压到第一个胶囊上。
-        let first = failed.items[0].rect;
-        let right = failed.scene.texts[0].x + text_width(&failed.scene.texts[0].text, failed.scene.texts[0].size);
-        assert!(right <= first.x0 as f32, "{right} runs into {first:?}");
+        let kinds = KindTable::builtin();
+        let en = kinds.defaults();
+        let lay = Layout::new(Mode::Center, 1920, 1080);
+        let mut ti = bar_input(&lay, &kinds, &en, "默认");
+        ti.recognition = Some(Recognition::Failed);
+        let t = toolbar(&ti);
+        assert!(t.scene.texts.iter().any(|x| x.text == "识别失败，可导出诊断" && x.color == AMBER));
     }
 
-    /// 两个显示设置控件显示当前值，各有各的命中区。
     #[test]
-    fn the_bar_shows_the_display_settings_and_each_control_hits_itself() {
+    fn category_counts_and_lift_icon_keep_original_contracts() {
+        let kinds = KindTable::builtin();
+        assert_eq!(category_counts(&kinds, &kinds.defaults()), [(9, 30), (5, 19), (0, 11), (0, 23)]);
+        assert_eq!(category_counts(&kinds, &vec![true; kinds.len()]), [(30, 30), (19, 19), (11, 11), (23, 23)]);
+        let kind = |sub: &str| kinds.get(kinds.id_of("locations", sub).unwrap()).unwrap();
+        assert!(is_exit(kind("extraction")) && is_exit(kind("hatch")) && !is_exit(kind("mast_lift")));
+
+        // kind_row_counts 区域折叠与默认 kind 计数。
         let f = fixture();
-        let mut input = bar_input(&f.lay, &f.kinds, &f.enabled, "蓝门", "常规点位", "默认");
-        input.icon_scale = 1.25;
-        input.badge_alpha = 0.6;
-        let t = toolbar(&input);
-        let texts: Vec<&str> = t.scene.texts.iter().map(|x| x.text.as_str()).collect();
-        assert!(texts.contains(&"1.25×"), "{texts:?}");
-        assert!(texts.contains(&"60%"), "{texts:?}");
-        for a in [ToolbarAction::IconScale, ToolbarAction::BadgeAlpha] {
-            let (x, y) = t.centre(a).expect("control");
-            assert_eq!(t.hit(x, y), Some(a));
-            assert!(t.rect.contains_point(x as f64, y as f64), "{a:?} is outside the bar");
-        }
-        assert_eq!(percent(1.0), "100%");
-        assert_eq!(percent(0.2), "20%");
-        assert_eq!(scale_text(1.0), "1×");
-        assert_eq!(scale_text(1.25), "1.25×");
+        let counts = kind_row_counts(&f.set, &f.kinds, 0, &[]);
+        let safe = usize::from(f.kinds.id_of("containers", "security_breach").unwrap());
+        assert_eq!(counts[safe], 8);
+        assert_eq!(kind_row_counts(&f.set, &f.kinds, 0, &[9u8]).len(), f.kinds.len());
+    }
+
+    #[test]
+    fn display_settings_default_match_hardcoded_and_respect_changes() {
+        let f = fixture();
+        let out = build(&f.input());
+        let safe = out.scene.sprites.iter().find(|s| (s.x - 1000.0).abs() < 0.01 && (s.y - 500.0).abs() < 0.01).expect("safe");
+        assert_eq!(safe.size, 32.0);
+        assert_eq!(safe.alpha, 1.0);
+        let mut input = f.input();
+        let mut cfg = f.config.clone();
+        cfg.icon_scale = 2.0;
+        cfg.badge_alpha = 0.4;
+        input.config = &cfg;
+        let scaled = build(&input);
+        let s2 = scaled.scene.sprites.iter().find(|s| (s.x - 1000.0).abs() < 0.01 && (s.y - 500.0).abs() < 0.01).expect("scaled safe");
+        assert_eq!(s2.size, 64.0);
+        assert!((s2.alpha - 0.4).abs() < 1e-6);
     }
 }

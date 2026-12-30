@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use arcradar_core::engine::SelfCapture;
 use arcradar_core::layout::Rect;
-use windows::Win32::Foundation::{CloseHandle, COLORREF, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, COLORREF, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
@@ -51,16 +51,15 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowRect,
     LoadCursorW, RegisterClassExW, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW,
+    SetWindowLongPtrW, SetWindowPos, CREATESTRUCTW,
     CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, GWLP_USERDATA, HCURSOR, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
     IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SW_HIDE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WNDCLASSEXW, WNDPROC,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
+    WINDOW_EX_STYLE, WNDCLASSEXW, WNDPROC,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
@@ -134,36 +133,28 @@ const LAYOUT_CACHE: usize = 2048;
 /// 最多告知引擎的精灵数量。
 const REPORTED_SPRITES: usize = arcradar_core::engine::MAX_SPRITES;
 
-/// 标明这是两个窗口中的哪一个。
+/// 标明这是哪一种叠加层窗口。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layer {
     /// 覆盖整个输出的标记层：置顶、分层，从不接收输入。
     Markers,
-    /// 工具栏：盖在工具栏矩形上的小窗口，接收落在它上面的点击。
+    /// 顶部状态条 / 筛选抽屉 / 下拉面板窗口：默认鼠标穿透，悬停展开后按热区接收点击与滚轮。
     Toolbar,
-    /// 常驻事件悬浮窗：默认锁定（点击穿透），解锁后接收点击与拖动。
-    EventHud,
 }
 
-/// 工具栏 / 事件悬浮窗窗口过程需要的数据。指针存放在窗口的 `GWLP_USERDATA` 里，
+/// 工具栏与抽屉窗口过程需要的数据。指针存放在窗口的 `GWLP_USERDATA` 里，
 /// 由拥有该窗口的线程读取。
 struct Clicks {
     /// 以窗口坐标表示的点击位置，由应用取走。
     queue: Arc<Mutex<Vec<(i32, i32)>>>,
-    /// 解锁后的拖动产生的最新桌面左上角坐标，由应用取走并持久化。
-    moves: Arc<Mutex<Vec<(i32, i32)>>>,
     /// 按钮是否是在该窗口上按下的。
     pressed: AtomicBool,
-    /// 本次按下是否已构成拖动（超过 4 像素阈值）；是则抬起时不算点击。
-    dragging: AtomicBool,
-    /// 悬浮窗是否处于解锁态（仅 `Layer::EventHud` 使用）。锁定时返回 `HTTRANSPARENT`。
+    /// 是否进入可交互态（展开抽屉时打开；默认收起精简条为 `false`，整窗穿透）。
     unlocked: AtomicBool,
-    /// 可见卡片内容高度（像素）：固定窗口高出它的透明尾部的鼠标命中也返回 HTTRANSPARENT。
+    /// 可见内容高度（窗口相对像素）：超出它的区域不命中。
     content_h: AtomicI32,
-    /// 按下时的桌面光标坐标。
-    press_cursor: std::cell::Cell<(i32, i32)>,
-    /// 按下时的窗口桌面左上角。
-    press_win: std::cell::Cell<(i32, i32)>,
+    /// 窗口相对坐标下的可交互热区；非空时只在这些矩形内返回 `HTCLIENT`，其余一律穿透。
+    hot: Arc<Mutex<Vec<(i32, i32, i32, i32)>>>,
 }
 
 pub struct Overlay {
@@ -201,10 +192,6 @@ pub struct Overlay {
     last_version: Option<u64>,
     last_rects: SelfCapture,
     offscreen: bool,
-    /// 事件悬浮窗独立显隐：与 `offscreen`（地图关闭时的屏外停放）完全无关。
-    hud_hidden: bool,
-    /// 事件悬浮窗当前窗口不透明度（0..=255，供锁定/解锁样式切换后恢复）。
-    hud_alpha: u8,
 }
 
 /// 叠加层对 `WM_NCHITTEST` 一律回答 `HTTRANSPARENT`，这才是让鼠标输入穿透到下层窗口的
@@ -236,55 +223,12 @@ impl Drop for WindowGuard {
     }
 }
 
-/// 工具栏窗口：只接收落在它上面的点击，别的什么都不做。
-///
-/// `WM_MOUSEACTIVATE` 回答 `MA_NOACTIVATE`，文档对它的定义是「不激活窗口，也不丢弃该鼠标
-/// 消息」：游戏保持焦点，点击照常送达。点击不会被转发到任何地方。
-///
-/// 只有当按钮是在本窗口上按下的，抬起才算数。鼠标被按下时所在的窗口捕获，所以在别处
-/// 按下的消息不会到这里；一次在工具栏上方结束的地图拖动会抬起一个从未在它上面按下的按钮。
+/// 顶部状态条 / 抽屉窗口过程：
+/// - `WM_MOUSEACTIVATE` 一律 `MA_NOACTIVATE`（不抢游戏焦点，左手无需键盘）；
+/// - `WM_NCHITTEST`：非交互态（`unlocked == false`）整窗返回 `HTTRANSPARENT`；交互态只命中
+///   `hot` 列表里的热区（窗口相对坐标），其余区域返回 `HTTRANSPARENT` 让鼠标直达游戏地图；
+/// - `WM_MOUSEWHEEL`：读取 `HIWORD(wparam)` 的有符号滚轮增量并入队，供应用调大小/透明度。
 unsafe extern "system" fn toolbar_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> windows::Win32::Foundation::LRESULT {
-    unsafe {
-        if msg == WM_NCCREATE {
-            let create = lparam.0 as *const CREATESTRUCTW;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*create).lpCreateParams as isize);
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
-        }
-        let clicks = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Clicks;
-        if clicks.is_null() {
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
-        }
-        match msg {
-            WM_MOUSEACTIVATE => windows::Win32::Foundation::LRESULT(MA_NOACTIVATE as isize),
-            WM_LBUTTONDOWN => {
-                (*clicks).pressed.store(true, Ordering::SeqCst);
-                windows::Win32::Foundation::LRESULT(0)
-            }
-            WM_LBUTTONUP => {
-                if (*clicks).pressed.swap(false, Ordering::SeqCst)
-                    && let Ok(mut queue) = (*clicks).queue.lock()
-                {
-                    let packed = lparam.0 as u32;
-                    queue.push(((packed & 0xFFFF) as u16 as i16 as i32, (packed >> 16) as u16 as i16 as i32));
-                }
-                windows::Win32::Foundation::LRESULT(0)
-            }
-            WM_NCDESTROY => {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                windows::Win32::Foundation::LRESULT(0)
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        }
-    }
-}
-
-/// 事件悬浮窗窗口过程：
-/// - `WM_MOUSEACTIVATE` 一律 `MA_NOACTIVATE`（不抢游戏焦点）；
-/// - 锁定态（`unlocked == false`）`WM_NCHITTEST` 返回 `HTTRANSPARENT`，配合 `WS_EX_TRANSPARENT |
-///   WS_EX_LAYERED` 保证跨进程点击穿透；
-/// - 解锁态返回 `HTCLIENT`，按住移动超过 3px 视为拖动并直接移动窗口（记录桌面位置供应用保存），
-///   未拖动的抬起视为一次行点击；整个过程不激活窗口。
-unsafe extern "system" fn event_hud_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> windows::Win32::Foundation::LRESULT {
     unsafe {
         if msg == WM_NCCREATE {
             let create = lparam.0 as *const CREATESTRUCTW;
@@ -301,67 +245,41 @@ unsafe extern "system" fn event_hud_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM
                 if !(*clicks).unlocked.load(Ordering::SeqCst) {
                     return windows::Win32::Foundation::LRESULT(HTTRANSPARENT as isize);
                 }
-                // 固定窗口里超出实际卡片底部的区域同样穿透，不挡游戏鼠标。
-                let mut cur = POINT::default();
+                // WM_NCHITTEST 的屏幕坐标由 lparam 给出（WindowFromPoint 与真实鼠标都走这里）；
+                // 读 GetCursorPos() 在合成命中测试或非物理鼠标位置上会拿错点。
                 let mut win = RECT::default();
-                if GetCursorPos(&mut cur).is_ok() && GetWindowRect(hwnd, &mut win).is_ok() {
-                    let rel_y = cur.y - win.top;
-                    if rel_y >= (*clicks).content_h.load(Ordering::SeqCst) {
-                        return windows::Win32::Foundation::LRESULT(HTTRANSPARENT as isize);
-                    }
+                if GetWindowRect(hwnd, &mut win).is_err() {
+                    return windows::Win32::Foundation::LRESULT(HTTRANSPARENT as isize);
                 }
-                windows::Win32::Foundation::LRESULT(HTCLIENT as isize)
+                let packed = lparam.0 as u32;
+                let cur_x = (packed & 0xFFFF) as u16 as i16 as i32;
+                let cur_y = ((packed >> 16) & 0xFFFF) as u16 as i16 as i32;
+                let rx = cur_x - win.left;
+                let ry = cur_y - win.top;
+                if ry >= (*clicks).content_h.load(Ordering::SeqCst) {
+                    return windows::Win32::Foundation::LRESULT(HTTRANSPARENT as isize);
+                }
+                let hit = (*clicks)
+                    .hot
+                    .lock()
+                    .map(|r| r.iter().any(|(x0, y0, x1, y1)| rx >= *x0 && rx < *x1 && ry >= *y0 && ry < *y1))
+                    .unwrap_or(false);
+                return windows::Win32::Foundation::LRESULT(if hit { HTCLIENT as isize } else { HTTRANSPARENT as isize });
             }
             WM_LBUTTONDOWN => {
                 if !(*clicks).unlocked.load(Ordering::SeqCst) {
                     return windows::Win32::Foundation::LRESULT(HTTRANSPARENT as isize);
                 }
                 (*clicks).pressed.store(true, Ordering::SeqCst);
-                (*clicks).dragging.store(false, Ordering::SeqCst);
-                let mut cur = POINT::default();
-                let mut win = RECT::default();
-                if GetCursorPos(&mut cur).is_ok() {
-                    (*clicks).press_cursor.set((cur.x, cur.y));
-                }
-                if GetWindowRect(hwnd, &mut win).is_ok() {
-                    (*clicks).press_win.set((win.left, win.top));
-                }
-                SetCapture(hwnd);
-                windows::Win32::Foundation::LRESULT(0)
-            }
-            WM_MOUSEMOVE => {
-                if (*clicks).unlocked.load(Ordering::SeqCst) && (*clicks).pressed.load(Ordering::SeqCst) {
-                    let mut cur = POINT::default();
-                    if GetCursorPos(&mut cur).is_ok() {
-                        let (px, py) = (*clicks).press_cursor.get();
-                        let (dx, dy) = (cur.x - px, cur.y - py);
-                        if !(*clicks).dragging.load(Ordering::SeqCst) && (dx.abs() + dy.abs() > 4) {
-                            (*clicks).dragging.store(true, Ordering::SeqCst);
-                        }
-                        if (*clicks).dragging.load(Ordering::SeqCst) {
-                            let (wx, wy) = (*clicks).press_win.get();
-                            let (nx, ny) = (wx + dx, wy + dy);
-                            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-                            if let Ok(mut q) = (*clicks).moves.lock() {
-                                q.push((nx, ny));
-                            }
-                        }
-                    }
-                }
                 windows::Win32::Foundation::LRESULT(0)
             }
             WM_LBUTTONUP => {
-                let was_pressed = (*clicks).pressed.swap(false, Ordering::SeqCst);
-                let was_dragging = (*clicks).dragging.swap(false, Ordering::SeqCst);
-                if was_pressed {
-                    let _ = ReleaseCapture();
-                    if !was_dragging
-                        && (*clicks).unlocked.load(Ordering::SeqCst)
-                        && let Ok(mut queue) = (*clicks).queue.lock()
-                    {
-                        let packed = lparam.0 as u32;
-                        queue.push(((packed & 0xFFFF) as u16 as i16 as i32, (packed >> 16) as u16 as i16 as i32));
-                    }
+                if (*clicks).pressed.swap(false, Ordering::SeqCst)
+                    && (*clicks).unlocked.load(Ordering::SeqCst)
+                    && let Ok(mut queue) = (*clicks).queue.lock()
+                {
+                    let packed = lparam.0 as u32;
+                    queue.push(((packed & 0xFFFF) as u16 as i16 as i32, (packed >> 16) as u16 as i16 as i32));
                 }
                 windows::Win32::Foundation::LRESULT(0)
             }
@@ -426,6 +344,7 @@ fn scene_version(scene: &Scene) -> u64 {
         }
         mix(rgb24(s.color));
         mix(u64::from(s.icon) | ((s.shape as u64) << 16));
+        mix(s.rim.to_bits() as u64);
         mix(s.ring.map_or(u64::MAX, rgb24));
     }
     mix(scene.texts.len() as u64);
@@ -447,11 +366,6 @@ fn scene_version(scene: &Scene) -> u64 {
         mix(rgb24(p.color));
     }
     h
-}
-
-fn opacity_to_alpha(opacity: f64) -> u8 {
-    let o = if opacity.is_finite() { opacity.clamp(0.3, 1.0) } else { 0.85 };
-    (o * 255.0).round().clamp(1.0, 255.0) as u8
 }
 
 fn rgb24(c: [u8; 3]) -> u64 {
@@ -487,10 +401,16 @@ impl Overlay {
             | WS_EX_NOREDIRECTIONBITMAP.0,
     );
 
-    /// 工具栏窗口：置顶、不激活、工具窗口、不重定向，既不带 `WS_EX_TRANSPARENT` 也不带
-    /// `WS_EX_LAYERED` —— 它参与命中测试，所以落在它矩形上的点击只会到达它，不会到别处。
+    /// 工具栏与抽屉窗口默认创建时的扩展样式：与标记层一致带 `WS_EX_TRANSPARENT | WS_EX_LAYERED`，
+    /// 默认完全鼠标穿透；悬停展开进入交互态时由 [`Self::set_click_through`] 去掉 `WS_EX_TRANSPARENT`、
+    /// 并由 `WM_NCHITTEST` 的热区列表精确放行控件点击。
     pub const TOOLBAR_EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(
-        WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOREDIRECTIONBITMAP.0,
+        WS_EX_TOPMOST.0
+            | WS_EX_TRANSPARENT.0
+            | WS_EX_LAYERED.0
+            | WS_EX_NOACTIVATE.0
+            | WS_EX_TOOLWINDOW.0
+            | WS_EX_NOREDIRECTIONBITMAP.0,
     );
 
     /// 创建标记层：覆盖整个目标输出的鼠标穿透窗口。
@@ -513,37 +433,6 @@ impl Overlay {
         Self::create_window(device, (output.left, output.top), window, Layer::Toolbar)
     }
 
-    /// 创建事件悬浮窗：局部小窗口（桌面左上角 `pos`、尺寸 `w × h`）。
-    /// 窗口隐藏与地图开关互不干扰（`set_hud_hidden`），锁定/解锁切换不重建窗口。
-    pub fn create_event_hud(
-        device: &ID3D11Device,
-        pos: (i32, i32),
-        w: i32,
-        h: i32,
-        visible: bool,
-        unlocked: bool,
-        opacity: f64,
-    ) -> Result<Self, String> {
-        let rect = RECT {
-            left: pos.0,
-            top: pos.1,
-            right: pos.0 + w.max(1),
-            bottom: pos.1 + h.max(1),
-        };
-        let mut o = Self::create_window(device, pos, rect, Layer::EventHud)?;
-        o.hud_alpha = opacity_to_alpha(opacity);
-        o.hud_hidden = visible; // 让 set_hud_hidden 一定执行一次
-        if !visible {
-            o.set_hud_hidden(true);
-        } else {
-            o.set_hud_hidden(false);
-        }
-        o.set_hud_unlocked(unlocked);
-        o.set_hud_opacity(opacity);
-        o.offscreen = false;
-        Ok(o)
-    }
-
     /// 创建窗口、合成交换链和 Direct2D 对象。每一步出错时都在错误信息里写明是哪一步：
     /// 这里一旦失败就没有叠加层，消息必须说明是哪个部分没能创建成功。
     ///
@@ -556,32 +445,24 @@ impl Overlay {
         );
         let instance = unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW: {e}"))?;
         let toolbar = kind == Layer::Toolbar;
-        let hud = kind == Layer::EventHud;
         let (class_name, title) = if toolbar {
             (w!("ArcRadarToolbar"), w!("ArcRadar toolbar"))
-        } else if hud {
-            (w!("ArcRadarEventHud"), w!("ArcRadar event hud"))
         } else {
             (w!("ArcRadarOverlay"), w!("ArcRadar overlay"))
         };
         // 该盒子与窗口同生共死：窗口过程通过 `GWLP_USERDATA` 读取它，而 `Drop` 会在该字段
-        // 被释放之前销毁窗口。
-        let clicks = (toolbar || hud).then(|| {
+        // 被释放之前销毁窗口。`unlocked` 默认 `false`：工具栏创建即完全鼠标穿透。
+        let clicks = toolbar.then(|| {
             Box::new(Clicks {
                 queue: Arc::new(Mutex::new(Vec::new())),
-                moves: Arc::new(Mutex::new(Vec::new())),
                 pressed: AtomicBool::new(false),
-                dragging: AtomicBool::new(false),
                 unlocked: AtomicBool::new(false),
                 content_h: AtomicI32::new(i32::MAX),
-                press_cursor: std::cell::Cell::new((0, 0)),
-                press_win: std::cell::Cell::new((0, 0)),
+                hot: Arc::new(Mutex::new(Vec::new())),
             })
         });
         let wndproc: WNDPROC = if toolbar {
             Some(toolbar_wndproc)
-        } else if hud {
-            Some(event_hud_wndproc)
         } else {
             Some(overlay_wndproc)
         };
@@ -590,8 +471,8 @@ impl Overlay {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: wndproc,
             hInstance: instance.into(),
-            // 工具栏和解锁后的事件悬浮窗用箭头光标；标记层永远不会在光标下面。
-            hCursor: if toolbar || hud {
+            // 工具栏交互态用箭头光标；标记层永远不会在光标下面。
+            hCursor: if toolbar {
                 unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() }
             } else {
                 HCURSOR::default()
@@ -627,14 +508,11 @@ impl Overlay {
         // 离开作用域的 `Clicks` 盒子。守卫负责销毁它。
         let guard = WindowGuard(hwnd);
 
-        // 没有设置任何属性的分层窗口根本不会被合成，所以即使合成由 DirectComposition 完成、
-        // alpha 不会改变任何像素，这次调用也必不可少。alpha 为 255 的 LWA_ALPHA 让窗口对
-        // DWM 的命中测试排除而言保持完全不透明，这正是它对输入透明的原因。工具栏不是分层窗口。
-        if !toolbar {
-            unsafe {
-                SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)
-                    .map_err(|e| format!("SetLayeredWindowAttributes: {e}"))?;
-            }
+        // 所有带 WS_EX_LAYERED 的窗口都必须显式调用 SetLayeredWindowAttributes 设 alpha=255：
+        // 未设置过分层属性的分层窗口输入 alpha 默认为 0，会被 WindowFromPoint 与跨进程点击命中跳过。
+        unsafe {
+            SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)
+                .map_err(|e| format!("SetLayeredWindowAttributes: {e}"))?;
         }
 
         let factory: IDXGIFactory2 = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }
@@ -728,8 +606,6 @@ impl Overlay {
             last_version: None,
             last_rects: SelfCapture::default(),
             offscreen: toolbar,
-            hud_hidden: false,
-            hud_alpha: 255,
         };
         Ok(overlay)
     }
@@ -802,7 +678,7 @@ impl Overlay {
     /// 绘制一个场景。只有内容与上一次绘制的场景不同时才呈现，所以静止的叠加层不占用合成器
     /// 的开销。返回是否呈现了。
     pub fn render(&mut self, scene: &Scene) -> Result<bool, String> {
-        if self.offscreen || self.hud_hidden {
+        if self.offscreen {
             self.redraws_skipped += 1;
             return Ok(false);
         }
@@ -998,6 +874,121 @@ impl Overlay {
         std::mem::take(&mut *c.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
+    /// 移动/调整工具栏或抽屉窗口到目标输出坐标下的 `rect`（显示器像素，相对目标输出左上角）。
+    /// 若屏幕位置未变仅尺寸变化也会重设交换链大小并重绘，不销毁重建窗口。
+    pub fn set_target_rect(&mut self, target_left: i32, target_top: i32, rect: Rect) {
+        let left = target_left + rect.x0;
+        let top = target_top + rect.y0;
+        let w = (rect.x1 - rect.x0).max(1);
+        let h = (rect.y1 - rect.y0).max(1);
+        let changed = self.rect.left != left || self.rect.top != top || self.rect.right - self.rect.left != w || self.rect.bottom - self.rect.top != h;
+        if !changed {
+            return;
+        }
+        self.rect = RECT { left, top, right: left + w, bottom: top + h };
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                left,
+                top,
+                w,
+                h,
+                SWP_NOACTIVATE,
+            );
+        }
+        let flag = if self.latency.is_some() {
+            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+        } else {
+            windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0)
+        };
+        let _ = unsafe { self.swap.ResizeBuffers(2, w as u32, h as u32, DXGI_FORMAT_B8G8R8A8_UNORM, flag) };
+        self.last_version = None;
+    }
+
+    /// 设置窗口相对坐标下的可交互热区（只有这些矩形内 `WM_NCHITTEST` 才返回 `HTCLIENT`）。
+    pub fn set_hot_rects(&self, rects: &[Rect]) {
+        if let Some(c) = &self.clicks {
+            if let Ok(mut r) = c.hot.lock() {
+                r.clear();
+                r.extend(rects.iter().map(|x| (x.x0, x.y0, x.x1, x.y1)));
+            }
+        }
+    }
+
+    /// 切换点击穿透：默认精简状态条 `pass_through = true`（整窗穿透，绝不挡游戏鼠标）；
+    /// 悬停展开或钉住抽屉时 `pass_through = false`（去掉 `WS_EX_TRANSPARENT`、加 `WS_EX_LAYERED`
+    /// 跨进程可命中，`WM_NCHITTEST` 再按热区把非控件区域继续穿透给游戏）。
+    pub fn set_click_through(&mut self, pass_through: bool) {
+        let unlocked = !pass_through;
+        if let Some(c) = &self.clicks {
+            let prev = c.unlocked.swap(unlocked, Ordering::SeqCst);
+            if prev != unlocked {
+                c.pressed.store(false, Ordering::SeqCst);
+                if let Ok(mut q) = c.queue.lock() { q.clear(); }
+            }
+            if !unlocked && let Ok(mut r) = c.hot.lock() {
+                r.clear();
+            }
+        }
+        let cur = unsafe { GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32 };
+        let has_tp = cur & WS_EX_TRANSPARENT.0 != 0;
+        let has_layered = cur & WS_EX_LAYERED.0 != 0;
+        // 穿透态需要 WS_EX_TRANSPARENT | WS_EX_LAYERED 双保险；交互态两个都必须去掉，
+        // 否则残留的 WS_EX_TRANSPARENT 会让 WindowFromPoint / 跨进程命中直接跳过本窗口。
+        if has_tp == pass_through && has_layered == pass_through {
+            return;
+        }
+        unsafe {
+            let mut style = cur;
+            if pass_through {
+                style |= WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0;
+            } else {
+                style &= !(WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0);
+            }
+            let _ = SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style as isize);
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    /// 切换命中测试穿透（同步切换 `WS_EX_TRANSPARENT`，但保留 `WS_EX_LAYERED` 使分层合成不闪黑），
+    /// 供右下角活动卡片随光标移入移出在 `HTCLIENT` 与 `HTTRANSPARENT` 之间逐帧即时切换。
+    pub fn set_pass_through(&mut self, pass_through: bool) {
+        if let Some(c) = &self.clicks {
+            let prev = c.unlocked.swap(!pass_through, Ordering::SeqCst);
+            if prev != pass_through {
+                c.pressed.store(false, Ordering::SeqCst);
+                if let Ok(mut q) = c.queue.lock() { q.clear(); }
+            }
+        }
+        let cur = unsafe { GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32 };
+        let has_tp = cur & WS_EX_TRANSPARENT.0 != 0;
+        if has_tp == pass_through {
+            return;
+        }
+        unsafe {
+            let style = if pass_through { cur | WS_EX_TRANSPARENT.0 } else { cur & !WS_EX_TRANSPARENT.0 };
+            let _ = SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style as isize);
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
     /// 把窗口移到屏外（或移回）而不销毁它。
     ///
     /// 常驻的置顶窗口会让 DWM 改变它的合成路径，代价是失去 VRR / G-Sync，所以地图一关闭窗口
@@ -1162,125 +1153,11 @@ impl Overlay {
         self.offscreen
     }
 
-    /// 事件悬浮窗独立显隐（与 `offscreen` 无关）：显示时调用 `SW_SHOWNOACTIVATE` 不抢焦点，
-    /// 并强制下一帧重绘；隐藏时 `SW_HIDE`。
-    pub fn set_hud_hidden(&mut self, hidden: bool) {
-        if self.hud_hidden == hidden {
-            return;
-        }
-        self.hud_hidden = hidden;
-        unsafe {
-            if hidden {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            } else {
-                // 回到当前记录的桌面坐标（拖动窗口过程里移动过的坐标已由 take_hud_moves 同步到 self.rect）。
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_TOPMOST),
-                    self.rect.left,
-                    self.rect.top,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            }
-        }
-        if !hidden {
-            self.last_version = None;
-            self.retop();
-        }
-    }
-
-    pub fn is_hud_hidden(&self) -> bool {
-        self.hud_hidden
-    }
-
-    /// 切换事件悬浮窗的锁定/解锁。锁定态恢复 `WS_EX_TRANSPARENT`（连同保留的 `WS_EX_LAYERED`
-    /// 与窗口过程 `HTTRANSPARENT`）实现跨进程点击穿透；解锁态去掉 `WS_EX_TRANSPARENT`、
-    /// 保留 `WS_EX_LAYERED` 以维持 `LWA_ALPHA` 不透明度。
-    pub fn set_hud_unlocked(&mut self, unlocked: bool) {
-        if let Some(c) = &self.clicks {
-            c.unlocked.store(unlocked, Ordering::SeqCst);
-            if !unlocked {
-                c.pressed.store(false, Ordering::SeqCst);
-                c.dragging.store(false, Ordering::SeqCst);
-                unsafe { let _ = ReleaseCapture(); }
-                if let Ok(mut q) = c.moves.lock() { q.clear(); }
-            }
-        }
-        unsafe {
-            let cur = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
-            let mut style = WINDOW_EX_STYLE(cur);
-            if unlocked {
-                style.0 &= !WS_EX_TRANSPARENT.0;
-            } else {
-                style.0 |= WS_EX_TRANSPARENT.0;
-            }
-            style.0 |= WS_EX_LAYERED.0;
-            let _ = SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style.0 as isize);
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), self.hud_alpha, LWA_ALPHA);
-        }
-    }
-
-    /// 设置事件悬浮窗窗口不透明度（0.3–1.0，经 `LWA_ALPHA` 作用于整窗，锁定/解锁均有效）。
-    pub fn set_hud_opacity(&mut self, opacity: f64) {
-        self.hud_alpha = opacity_to_alpha(opacity);
-        unsafe {
-            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), self.hud_alpha, LWA_ALPHA);
-        }
-    }
-
-    /// 设置可见卡片的高度（窗口相对像素）：解锁态超出该高度的透明尾部不拦截鼠标。
-    pub fn set_hud_content_height(&self, height: i32) {
-        if let Some(c) = &self.clicks {
-            c.content_h.store(height, Ordering::SeqCst);
-        }
-    }
-
-    /// 移动事件悬浮窗到指定桌面坐标并同步内部 `rect` / `origin`（场景局部原点仍为窗口左上角）。
-    pub fn set_hud_position(&mut self, x: i32, y: i32) {
-        let w = self.rect.right - self.rect.left;
-        let h = self.rect.bottom - self.rect.top;
-        self.rect = RECT { left: x, top: y, right: x + w, bottom: y + h };
-        self.origin = (x, y);
-        unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
-    }
-
-    /// 取走悬浮窗拖动产生的新桌面坐标（每次返回所有移动点，并同步 `self.rect` 到最后位置），
-    /// 调用方取最后一个元素持久化即可。
-    pub fn take_hud_moves(&mut self) -> Vec<(i32, i32)> {
-        let Some(c) = &self.clicks else { return Vec::new() };
-        let moves: Vec<(i32, i32)> = match c.moves.lock() {
-            Ok(mut q) => std::mem::take(&mut *q),
-            Err(e) => std::mem::take(&mut *e.into_inner()),
-        };
-        if let Some(&(x, y)) = moves.last() {
-            let w = self.rect.right - self.rect.left;
-            let h = self.rect.bottom - self.rect.top;
-            self.rect = RECT { left: x, top: y, right: x + w, bottom: y + h };
-            self.origin = (x, y);
-        }
-        moves
+    /// 离屏像素回读专用：把内部场景原点 `origin` 与 `rect` 对齐到 `(0,0)-(w,h)`，
+    /// 使 `render_to_pixels` 绘制时 `ox = rect.left - origin.0 = 0`，与传入的场景坐标系完全一致。
+    pub fn align_offscreen_origin(&mut self, w: i32, h: i32) {
+        self.rect = RECT { left: 0, top: 0, right: w.max(1), bottom: h.max(1) };
+        self.origin = (0, 0);
     }
 
     /// 重新置顶。无边框游戏会把置顶抢走；这里每秒执行一次。
@@ -1317,7 +1194,7 @@ mod tests {
     use crate::badge::Shape;
 
     fn sprite() -> Sprite {
-        Sprite { x: 10.0, y: 20.0, size: 36.0, icon: 3, shape: Shape::Disc, color: [1, 2, 3], ring: None, alpha: 1.0 }
+        Sprite { x: 10.0, y: 20.0, size: 36.0, icon: 3, shape: Shape::Disc, color: [1, 2, 3], ring: None, rim: 0.0, alpha: 1.0 }
     }
 
     #[test]

@@ -11,8 +11,6 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use arcradar_core::config::HUD_OPACITY_STEPS_PCT;
-
 use crate::event_hud::FOLLOW_CATALOG;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -67,12 +65,12 @@ const MENU_GUIDANCE: usize = 4;
 const MENU_QUIT: usize = 5;
 /// 「问题反馈」由外壳自己处理（开说明窗口，页面由窗口里的按钮打开），不作为命令交给应用。
 const MENU_FEEDBACK: usize = 6;
-/// 「显示事件悬浮窗」开关项。
-const MENU_HUD_TOGGLE: usize = 7;
-/// 「解锁移动位置」开关项。
-const MENU_HUD_UNLOCK: usize = 8;
-/// 不透明度档位与关注事件的菜单项 id 基址（用整数 id 映射下标，保持 `Command: Copy`）。
-const MENU_HUD_OPACITY_BASE: usize = 0x4000;
+/// 「显示点位 (F9)」开关项。
+const MENU_MARKERS_TOGGLE: usize = 7;
+/// 「显示工具栏 (F10)」开关项（常量名沿用历史内部标识）。
+const MENU_MENU_PIN: usize = 8;
+/// 「活动排期卡片 (F8)」开关项。
+const MENU_ACTIVITY_TOGGLE: usize = 9;
 const MENU_HUD_FOLLOW_BASE: usize = 0x4100;
 
 const CLASS_SHELL: PCWSTR = w!("ArcRadarShell");
@@ -133,11 +131,14 @@ fn open_url(url: &str) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyAction {
+    /// `F9`：显示 / 隐藏点位叠加层。
     ToggleOverlay,
+    /// `F10`：显示 / 隐藏顶部窄工具条。
     TogglePanel,
+    /// `F11`：循环切换预设（默认 → 全部 → 精简）。
     CyclePreset,
+    /// `F8`：显示 / 隐藏右下角活动排期卡片（绑定配置项 `toggle_event_hud`）。
     ToggleEventHud,
-    ToggleEventHudLock,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,31 +148,30 @@ pub enum Command {
     OpenLog,
     /// 「为什么看不到叠加层」的说明窗口。
     ShowGuidance,
-    /// 托盘开关「显示事件悬浮窗」（热键 F8 同样切换它）。
-    ToggleEventHud,
-    /// 托盘开关「解锁移动位置」：解锁后悬浮窗接收鼠标拖动与点击关注，锁定恢复点击穿透。
-    ToggleEventHudUnlock,
-    /// 设置事件悬浮窗不透明度（百分比 30..=100）。
-    SetEventHudOpacity(u8),
+    /// 托盘「显示点位 (F9)」。
+    ToggleOverlay,
+    /// 托盘「显示工具栏 (F10)」：与按 F10 相同（显示 / 隐藏顶部窄工具条）。
+    TogglePanel,
+    /// 托盘「活动排期卡片 (F8)」：与按 F8 相同。
+    ToggleActivityCard,
     /// 切换关注某个事件：下标指向 `event_hud::FOLLOW_CATALOG`（存规范名）。
     ToggleFollowedEvent(usize),
     Quit,
 }
 
-/// 托盘菜单里事件悬浮窗相关项的勾选状态。由 `App` 每次变化后同步给 `Shell`，
-/// 右键打开菜单时按它即时构建带勾选项的 `HMENU`。
+/// 托盘菜单项的勾选状态。由 `App` 在状态变化后同步给 `Shell`。
 #[derive(Clone, Debug, PartialEq)]
 pub struct HudMenuState {
-    pub visible: bool,
-    pub unlocked: bool,
-    pub opacity: f64,
+    pub show_overlay: bool,
+    pub toolbar_visible: bool,
+    pub activity_open: bool,
     /// 已关注事件的规范名列表。
     pub followed: Vec<String>,
 }
 
 impl Default for HudMenuState {
     fn default() -> Self {
-        Self { visible: false, unlocked: false, opacity: 0.85, followed: Vec::new() }
+        Self { show_overlay: true, toolbar_visible: true, activity_open: true, followed: Vec::new() }
     }
 }
 
@@ -426,10 +426,6 @@ fn register_class(class: PCWSTR, proc: WNDPROC) -> Result<(), String> {
 
 fn command_of(id: u32) -> Option<Command> {
     let raw = id as usize;
-    if (MENU_HUD_OPACITY_BASE..MENU_HUD_OPACITY_BASE + HUD_OPACITY_STEPS_PCT.len()).contains(&raw) {
-        let pct = HUD_OPACITY_STEPS_PCT[raw - MENU_HUD_OPACITY_BASE] as u8;
-        return Some(Command::SetEventHudOpacity(pct));
-    }
     if (MENU_HUD_FOLLOW_BASE..MENU_HUD_FOLLOW_BASE + FOLLOW_CATALOG.len()).contains(&raw) {
         return Some(Command::ToggleFollowedEvent(raw - MENU_HUD_FOLLOW_BASE));
     }
@@ -438,8 +434,9 @@ fn command_of(id: u32) -> Option<Command> {
         MENU_EXPORT => Command::ExportDiagnostics,
         MENU_OPEN_LOG => Command::OpenLog,
         MENU_GUIDANCE => Command::ShowGuidance,
-        MENU_HUD_TOGGLE => Command::ToggleEventHud,
-        MENU_HUD_UNLOCK => Command::ToggleEventHudUnlock,
+        MENU_MARKERS_TOGGLE => Command::ToggleOverlay,
+        MENU_MENU_PIN => Command::TogglePanel,
+        MENU_ACTIVITY_TOGGLE => Command::ToggleActivityCard,
         MENU_QUIT => Command::Quit,
         _ => return None,
     })
@@ -450,29 +447,15 @@ pub fn build_menu_with(state: &HudMenuState) -> Result<HMENU, String> {
     // SAFETY: 都是按文档参数调用的普通菜单函数；宽字符串标签都比这些调用活得久。
     unsafe {
         let menu = CreatePopupMenu().map_err(|e| format!("CreatePopupMenu failed: {e}"))?;
-        let alpha_popup = CreatePopupMenu().map_err(|e| format!("CreatePopupMenu(alpha): {e}"))?;
         let follow_popup = CreatePopupMenu().map_err(|e| format!("CreatePopupMenu(follow): {e}"))?;
         let cleanup = |root: HMENU| {
             let _ = DestroyMenu(root);
         };
 
-        let alpha_pct = (state.opacity * 100.0).round() as u32;
-        for (idx, &pct) in HUD_OPACITY_STEPS_PCT.iter().enumerate() {
-            let label = wide(&format!("{pct}%"));
-            // 手写的非档位不透明度不强行勾某个档：只有精确匹配档位才打勾。
-            let flags = if pct == alpha_pct { MF_STRING | MF_CHECKED } else { MF_STRING };
-            if AppendMenuW(alpha_popup, flags, MENU_HUD_OPACITY_BASE + idx, PCWSTR::from_raw(label.as_ptr())).is_err() {
-                let _ = DestroyMenu(alpha_popup);
-                let _ = DestroyMenu(follow_popup);
-                cleanup(menu);
-                return Err("AppendMenuW(alpha) failed".to_string());
-            }
-        }
         for (idx, (canon, cn)) in FOLLOW_CATALOG.iter().enumerate() {
             let label = wide(cn);
             let flags = if state.followed.iter().any(|f| f == canon) { MF_STRING | MF_CHECKED } else { MF_STRING };
             if AppendMenuW(follow_popup, flags, MENU_HUD_FOLLOW_BASE + idx, PCWSTR::from_raw(label.as_ptr())).is_err() {
-                let _ = DestroyMenu(alpha_popup);
                 let _ = DestroyMenu(follow_popup);
                 cleanup(menu);
                 return Err("AppendMenuW(follow) failed".to_string());
@@ -501,8 +484,9 @@ pub fn build_menu_with(state: &HudMenuState) -> Result<HMENU, String> {
             }
         }
         let hud_items = [
-            (MENU_HUD_TOGGLE, "显示事件悬浮窗", state.visible),
-            (MENU_HUD_UNLOCK, "解锁移动位置", state.unlocked),
+            (MENU_MARKERS_TOGGLE, "显示点位 (F9)", state.show_overlay),
+            (MENU_MENU_PIN, "显示工具栏 (F10)", state.toolbar_visible),
+            (MENU_ACTIVITY_TOGGLE, "活动排期卡片 (F8)", state.activity_open),
         ];
         for (id, text, on) in hud_items {
             let label = wide(text);
@@ -511,11 +495,6 @@ pub fn build_menu_with(state: &HudMenuState) -> Result<HMENU, String> {
                 cleanup(menu);
                 return Err(format!("AppendMenuW(hud): {text}"));
             }
-        }
-        let alpha_title = wide("不透明度");
-        if AppendMenuW(menu, MF_POPUP, alpha_popup.0 as usize, PCWSTR::from_raw(alpha_title.as_ptr())).is_err() {
-            cleanup(menu);
-            return Err("AppendMenuW(alpha popup) failed".to_string());
         }
         let follow_title = wide("关注事件");
         if AppendMenuW(menu, MF_POPUP, follow_popup.0 as usize, PCWSTR::from_raw(follow_title.as_ptr())).is_err() {
@@ -970,7 +949,7 @@ impl Shell {
         })
     }
 
-    /// 同步事件悬浮窗相关菜单项的勾选状态（下次右键打开托盘菜单时生效）。
+    /// 同步菜单勾选项状态（下次右键打开托盘菜单时生效）。
     pub fn set_hud_menu_state(&self, state: HudMenuState) {
         if let Ok(mut guard) = self.shared.hud_menu.lock() {
             *guard = state;
@@ -1351,99 +1330,86 @@ mod tests {
             MENU_EXPORT,
             MENU_OPEN_LOG,
             MENU_GUIDANCE,
-            MENU_HUD_TOGGLE,
-            MENU_HUD_UNLOCK,
+            MENU_MARKERS_TOGGLE,
+            MENU_MENU_PIN,
+            MENU_ACTIVITY_TOGGLE,
             MENU_QUIT,
-            MENU_HUD_OPACITY_BASE,
             MENU_HUD_FOLLOW_BASE,
         ] {
             assert!(command_of(id as u32).is_some(), "{id} has no command");
         }
-        assert_eq!(command_of((MENU_HUD_OPACITY_BASE + 2) as u32), Some(Command::SetEventHudOpacity(70)));
+        assert_eq!(command_of(MENU_MARKERS_TOGGLE as u32), Some(Command::ToggleOverlay));
+        assert_eq!(command_of(MENU_MENU_PIN as u32), Some(Command::TogglePanel));
+        assert_eq!(command_of(MENU_ACTIVITY_TOGGLE as u32), Some(Command::ToggleActivityCard));
         assert_eq!(command_of((MENU_HUD_FOLLOW_BASE + 6) as u32), Some(Command::ToggleFollowedEvent(6)));
-        // 「问题反馈」不交给应用：外壳自己开窗口。
         assert_eq!(command_of(MENU_FEEDBACK as u32), None);
         assert_eq!(command_of(0), None);
         assert_eq!(command_of(99), None);
     }
 
     #[test]
-    fn parses_f8_for_event_hud_hotkey() {
+    fn parses_f8_f9_f10_f11_function_keys() {
         assert_eq!(parse_combo("F8"), Some((0, 0x77)));
-        assert_eq!(parse_combo("F7"), Some((0, 0x76)));
+        assert_eq!(parse_combo("F9"), Some((0, 0x78)));
+        assert_eq!(parse_combo("F10"), Some((0, 0x79)));
+        assert_eq!(parse_combo("F11"), Some((0, 0x7A)));
     }
 
     #[test]
-    fn follow_and_opacity_submenu_checks_track_menu_state() {
+    fn follow_submenu_checks_track_followed_state() {
         use windows::Win32::UI::WindowsAndMessaging::{GetSubMenu, MF_BYPOSITION};
         let state = HudMenuState {
-            visible: true,
-            unlocked: false,
-            opacity: 0.7,
+            show_overlay: true,
+            toolbar_visible: false,
+            activity_open: true,
             followed: vec!["Harvester".to_string()],
         };
         let menu = build_menu_with(&state).unwrap();
         unsafe {
             let root_flags7 = GetMenuState(menu, 7, MF_BYPOSITION);
             let root_flags8 = GetMenuState(menu, 8, MF_BYPOSITION);
-            assert_ne!(root_flags7 & MF_CHECKED.0, 0);
-            assert_eq!(root_flags8 & MF_CHECKED.0, 0);
-            let am = GetSubMenu(menu, 9);
-            assert!(!am.is_invalid());
-            assert_eq!(GetMenuItemCount(Some(am)), 5);
-            assert_eq!(GetMenuState(am, 0, MF_BYPOSITION) & MF_CHECKED.0, 0); // 30%
-            assert_ne!(GetMenuState(am, 2, MF_BYPOSITION) & MF_CHECKED.0, 0); // 70%
+            let root_flags9 = GetMenuState(menu, 9, MF_BYPOSITION);
+            assert_ne!(root_flags7 & MF_CHECKED.0, 0, "显示点位带勾");
+            assert_eq!(root_flags8 & MF_CHECKED.0, 0, "工具栏隐藏时不带勾");
+            assert_ne!(root_flags9 & MF_CHECKED.0, 0, "活动排期卡片显示带勾");
+
             let fm = GetSubMenu(menu, 10);
             assert!(!fm.is_invalid());
             assert_eq!(GetMenuItemCount(Some(fm)), FOLLOW_CATALOG.len() as i32);
-            // 只勾「绝境女王」时：绝境女王带勾、收割者不带勾；只勾「收割者」时反之。
             let harv_idx = FOLLOW_CATALOG.iter().position(|(k, _)| *k == "Harvester").unwrap() as u32;
             let hell_idx = FOLLOW_CATALOG.iter().position(|(k, _)| *k == crate::event_hud::HARVESTER_HELL_KEY).unwrap() as u32;
+            assert_ne!(GetMenuState(fm, harv_idx, MF_BYPOSITION) & MF_CHECKED.0, 0);
+            assert_eq!(GetMenuState(fm, hell_idx, MF_BYPOSITION) & MF_CHECKED.0, 0);
+
             let mut only_hell = state.clone();
             only_hell.followed = vec![crate::event_hud::HARVESTER_HELL_KEY.to_string()];
             let menu_hell = build_menu_with(&only_hell).unwrap();
             let fm_hell = GetSubMenu(menu_hell, 10);
             assert_ne!(GetMenuState(fm_hell, hell_idx, MF_BYPOSITION) & MF_CHECKED.0, 0);
-            assert_eq!(GetMenuState(fm_hell, harv_idx, MF_BYPOSITION) & MF_CHECKED.0, 0, "只勾绝境女王时收割者菜单项绝不能被勾上");
+            assert_eq!(GetMenuState(fm_hell, harv_idx, MF_BYPOSITION) & MF_CHECKED.0, 0);
             let _ = DestroyMenu(menu_hell);
-
-            let mut only_harv = state.clone();
-            only_harv.followed = vec!["Harvester".to_string()];
-            let menu_harv = build_menu_with(&only_harv).unwrap();
-            let fm_harv = GetSubMenu(menu_harv, 10);
-            assert_ne!(GetMenuState(fm_harv, harv_idx, MF_BYPOSITION) & MF_CHECKED.0, 0);
-            assert_eq!(GetMenuState(fm_harv, hell_idx, MF_BYPOSITION) & MF_CHECKED.0, 0, "只勾收割者时绝境女王菜单项绝不能被勾上");
-            let _ = DestroyMenu(menu_harv);
-            assert_eq!(GetMenuState(fm, 0, MF_BYPOSITION) & MF_CHECKED.0, 0); // Lush Blooms
-            assert_ne!(GetMenuState(fm, 6, MF_BYPOSITION) & MF_CHECKED.0, 0); // Harvester
             let _ = DestroyMenu(menu);
         }
     }
 
     #[test]
-    fn the_tray_menu_keeps_its_items_and_adds_event_hud_controls() {
+    fn the_tray_menu_keeps_original_items_and_unified_menu_items() {
         let state = HudMenuState {
-            visible: true,
-            unlocked: true,
-            opacity: 0.5,
+            show_overlay: true,
+            toolbar_visible: true,
+            activity_open: false,
             followed: vec!["Harvester".to_string(), "Lush Blooms".to_string()],
         };
         let menu = build_menu_with(&state).expect("tray menu");
-        // SAFETY: `menu` 是刚创建的弹出菜单；读完所有项与子菜单后统一销毁。
-        let (labels, checked_flags) = unsafe {
-            let labels: Vec<String> = (0..GetMenuItemCount(Some(menu)))
+        let labels: Vec<String> = unsafe {
+            (0..GetMenuItemCount(Some(menu)))
                 .map(|pos| {
                     let mut buf = [0u16; 64];
                     let len = GetMenuStringW(menu, pos as u32, Some(&mut buf), MF_BYPOSITION);
                     String::from_utf16_lossy(&buf[..len.max(0) as usize])
                 })
-                .collect();
-            let flags: Vec<u32> = (0..GetMenuItemCount(Some(menu)))
-                .map(|pos| GetMenuState(menu, pos as u32, MF_BYPOSITION))
-                .collect();
-            (labels, flags)
+                .collect()
         };
-        let _ = checked_flags;
         unsafe { let _ = DestroyMenu(menu); }
         assert_eq!(
             labels,
@@ -1455,14 +1421,17 @@ mod tests {
                 "为什么看不到叠加层",
                 "问题反馈",
                 "",
-                "显示事件悬浮窗",
-                "解锁移动位置",
-                "不透明度",
+                "显示点位 (F9)",
+                "显示工具栏 (F10)",
+                "活动排期卡片 (F8)",
                 "关注事件",
                 "",
                 "退出",
             ]
         );
+        for bad in ["显示事件悬浮窗", "解锁移动位置", "不透明度"] {
+            assert!(!labels.iter().any(|l| l == bad), "旧独立悬浮窗菜单项必须删除: {bad}");
+        }
     }
 
     #[test]

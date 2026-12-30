@@ -81,8 +81,8 @@ const BUILTIN: [(&str, &str, &str, u8, bool, [u8; 3]); 83] = [
     ("containers", "industrial_container", "工业集装箱", 9, false, hex_color("#b0b7bf")),
     ("containers", "base_container", "容器", 10, false, hex_color("#868e96")),
     // locations（地点）
-    ("locations", "extraction", "撤离点", 0, true, hex_color("#35e06a")),
-    ("locations", "hatch", "奇袭者暗门", 0, true, hex_color("#35e06a")),
+    ("locations", "extraction", "撤离点", 0, false, hex_color("#35e06a")),
+    ("locations", "hatch", "奇袭者暗门", 0, false, hex_color("#35e06a")),
     ("locations", "mast_lift", "升降机", 0, true, hex_color("#4cc9f0")),
     ("locations", "locked_room", "上锁的房间", 1, true, hex_color("#ff4d4d")),
     ("locations", "supply_station", "补给呼叫站", 7, true, hex_color("#7cffb2")),
@@ -343,7 +343,7 @@ mod tests {
         let doc = doc_rows();
         assert_eq!(doc.len(), 83);
         assert_eq!(table.len(), 83);
-        assert_eq!(table.defaults().iter().filter(|on| **on).count(), 16);
+        assert_eq!(table.defaults().iter().filter(|on| **on).count(), 14);
         for (category, subcategory, zh, priority, default_on, color) in doc {
             let id = table
                 .id_of(&category, &subcategory)

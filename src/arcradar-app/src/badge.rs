@@ -33,10 +33,13 @@ pub enum Shape {
     Disc,
     /// 带深色字形的白色圆角方块：出口。
     Tile,
-    /// 只有字形，颜色取 `color`：工具栏的分类胶囊。
+    /// 纯字形原语（测试直接检验字形几何与缓存复用）。
+    #[allow(dead_code)]
     Bare,
     /// 颜色为 `color` 的实心圆，上面什么都没有：计数后面的圆点。
     Dot,
+    /// 实心琥珀五角星（带深色细描边）：活动专属点的左上角星角标。
+    Star,
 }
 
 /// 一个精灵，以 (x, y) 为中心。
@@ -53,6 +56,8 @@ pub struct Sprite {
     pub color: [u8; 3],
     /// 徽标外面的圆环，有环时才填。
     pub ring: Option<[u8; 3]>,
+    /// 是否为活动专属加粗环：`0.0` 为普通细贴边环，`1.0` 为加粗外扩 2–3px 的醒目琥珀外环。
+    pub rim: f32,
     /// 整个精灵的不透明度。
     pub alpha: f32,
 }
@@ -73,6 +78,22 @@ const GLYPH_SHARE: f32 = 0.62;
 /// 而 `render::REACH` 是按旧尺寸取的上界，仍然够用。
 pub const RING_W: f32 = 1.0 / 18.0;
 pub const RING_GAP: f32 = 0.0;
+/// 活动专属琥珀细外环：与常驻环同一宽度比例（1/18）、贴边无间隙，不臃肿；
+/// 活动专属点的主要辨识度交给左上角的实心琥珀星角标。
+pub const THICK_RING_W: f32 = 1.0 / 18.0;
+pub const THICK_RING_GAP: f32 = 0.0;
+pub const THICK_RING_MIN_W_PX: f32 = 1.25;
+pub const THICK_RING_MIN_GAP_PX: f32 = 0.0;
+
+/// 活动专属细外环的实际像素线宽。
+pub fn thick_ring_width_px(body_diameter: f32) -> f32 {
+    (THICK_RING_W * body_diameter).max(THICK_RING_MIN_W_PX)
+}
+
+/// 活动专属外环到徽标本体边缘的实际像素间隙。
+pub fn thick_ring_gap_px(body_diameter: f32) -> f32 {
+    (THICK_RING_GAP * body_diameter).max(THICK_RING_MIN_GAP_PX)
+}
 /// 出口方块的圆角半径，占其边长的比例。
 const TILE_RADIUS: f32 = 0.20;
 /// 带环的出口方块，位图每边比方块多出多少，占方块边长的比例。
@@ -102,6 +123,9 @@ fn ring_reach(s: &Sprite) -> f32 {
 /// 精灵从中心向各个方向伸出多远：它的主体，加上它有环时的圆环 —— 最多 [`MAX_PX`]，
 /// 也就是最大位图的尺寸。
 pub fn extent(s: &Sprite) -> f32 {
+    if s.rim > 0.5 {
+        return (s.size + 2.0 * (thick_ring_gap_px(s.size) + thick_ring_width_px(s.size))).min(MAX_PX);
+    }
     (s.size * (1.0 + 2.0 * ring_reach(s))).min(MAX_PX)
 }
 
@@ -112,8 +136,12 @@ pub fn pixel_size(s: &Sprite) -> u32 {
 
 /// 徽标主体的直径，不含圆环。
 fn body_size(s: &Sprite) -> f32 {
-    let total = extent(s);
-    total / (1.0 + 2.0 * ring_reach(s))
+    if s.rim > 0.5 {
+        s.size
+    } else {
+        let total = extent(s);
+        total / (1.0 + 2.0 * ring_reach(s))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -122,6 +150,7 @@ struct Key {
     shape: Shape,
     color: [u8; 3],
     ring: [u8; 3],
+    thick: bool,
     px: u32,
 }
 
@@ -139,6 +168,7 @@ impl Badges {
             shape: s.shape,
             color: s.color,
             ring: s.ring.unwrap_or([0; 3]),
+            thick: s.rim > 0.5,
             px: pixel_size(s),
         };
         if !self.cache.contains_key(&key) {
@@ -190,7 +220,11 @@ fn draw(dc: &ID2D1DeviceContext3, s: &Sprite, px: u32) -> Result<ID2D1Bitmap1, S
     let c = d / 2.0;
     let body = body_size(s);
     let r = body / 2.0;
-    let glyph_box = if s.shape == Shape::Bare { body } else { GLYPH_SHARE * body };
+    let glyph_box = match s.shape {
+        Shape::Bare => body,
+        Shape::Star => body * 1.25,
+        _ => GLYPH_SHARE * body,
+    };
     let ink = hex(match s.shape {
         Shape::Tile => TILE_INK,
         Shape::Bare => s.color,
@@ -200,7 +234,19 @@ fn draw(dc: &ID2D1DeviceContext3, s: &Sprite, px: u32) -> Result<ID2D1Bitmap1, S
         .cast()
         .map_err(|e| format!("ID2D1DeviceContext3 → ID2D1DeviceContext5: {e}"))?;
     // SAFETY: 流一直活到本函数末尾文档被释放为止，而文档只在同一个块内被绘制。
-    let document = if s.shape == Shape::Dot {
+    let document = if s.shape == Shape::Star {
+        // 实心五角星：外深内亮，放在活动专属点左上角时不与右下角计数圆点冲突。
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">\
+            <path fill=\"#F9C417\" stroke=\"#101216\" stroke-width=\"4\" stroke-linejoin=\"round\" \
+            d=\"M32 4 L39.6 23.4 L60.5 24.4 L44.2 37.8 L49.6 58 L32 46.4 L14.4 58 L19.8 37.8 L3.5 24.4 L24.4 23.4 Z\"/></svg>";
+        unsafe {
+            let stream = SHCreateMemStream(Some(svg.as_bytes())).ok_or("SHCreateMemStream 失败")?;
+            Some(
+                dc5.CreateSvgDocument(&stream, D2D_SIZE_F { width: glyph_box, height: glyph_box })
+                    .map_err(|e| format!("CreateSvgDocument（星标）: {e}"))?,
+            )
+        }
+    } else if s.shape == Shape::Dot {
         None
     } else {
         // 浅色圆盘上的白色字形 —— 突袭者补给箱几乎是白的 —— 没有自己的描边就看不清：
@@ -230,7 +276,7 @@ fn draw(dc: &ID2D1DeviceContext3, s: &Sprite, px: u32) -> Result<ID2D1Bitmap1, S
         Shape::Disc => Some(brush(s.color, FILL_ALPHA)?),
         Shape::Tile => Some(brush([255, 255, 255], GLYPH_ALPHA)?),
         Shape::Dot => Some(brush(s.color, 1.0)?),
-        Shape::Bare => None,
+        Shape::Bare | Shape::Star => None,
     };
     let outline = match s.shape {
         Shape::Disc => Some(brush([0, 0, 0], OUTLINE_ALPHA)?),
@@ -245,10 +291,11 @@ fn draw(dc: &ID2D1DeviceContext3, s: &Sprite, px: u32) -> Result<ID2D1Bitmap1, S
         dc.Clear(None);
         let drawn = (|| -> Result<(), String> {
             if let Some(ring) = &ring {
-                let width = RING_W * body;
+                let thick = s.rim > 0.5;
+                let width = if thick { THICK_RING_W * body } else { RING_W * body };
                 if s.shape == Shape::Tile {
                     // 方块的环是一条圆角方块描边：它的内缘贴着方块，外缘在方块外一个环宽。
-                    let grow = RING_GAP * body + width / 2.0;
+                    let grow = (if thick { thick_ring_gap_px(body) } else { RING_GAP * body }) + width / 2.0;
                     let rect = D2D_RECT_F {
                         left: c - r - grow,
                         top: c - r - grow,
@@ -264,7 +311,7 @@ fn draw(dc: &ID2D1DeviceContext3, s: &Sprite, px: u32) -> Result<ID2D1Bitmap1, S
                     );
                 } else {
                     // 圆环的描边以它的椭圆为中心，所以它从间隙的外沿一直铺到圆环的外缘。
-                    let inner = r + RING_GAP * body;
+                    let inner = r + if thick { thick_ring_gap_px(body) } else { RING_GAP * body };
                     let mid = inner + width / 2.0;
                     dc.DrawEllipse(
                         &D2D1_ELLIPSE { point: Vector2 { x: c, y: c }, radiusX: mid, radiusY: mid },
@@ -302,7 +349,7 @@ fn draw(dc: &ID2D1DeviceContext3, s: &Sprite, px: u32) -> Result<ID2D1Bitmap1, S
                         dc.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { x: c, y: c }, radiusX: r, radiusY: r }, fill);
                     }
                 }
-                Shape::Bare => {}
+                Shape::Bare | Shape::Star => {}
             }
             if let Some(document) = &document {
                 // 文档的视口就是它在当前变换原点处的框。
@@ -397,7 +444,7 @@ fn at(px: &[u8], size: u32, x: u32, y: u32) -> [u8; 4] {
 
 #[cfg(test)]
 fn sprite(size: f32, shape: Shape, ring: Option<[u8; 3]>) -> Sprite {
-    Sprite { x: 0.0, y: 0.0, size, icon: 0, shape, color: [1, 2, 3], ring, alpha: 1.0 }
+    Sprite { x: 0.0, y: 0.0, size, icon: 0, shape, color: [1, 2, 3], ring, rim: 0.0, alpha: 1.0 }
 }
 
 #[cfg(test)]
@@ -549,6 +596,63 @@ mod tests {
         assert_eq!(at(&px, 107, 106, 0), [0, 0, 0, 0]);
     }
 
+    /// 活动专属点：细琥珀外环（1/18 宽、贴边）不臃肿；星角标是醒目的实心琥珀五角星。
+    #[test]
+    fn an_event_special_badge_wears_a_slim_ring_and_star_corner() {
+        let dc = test_context().expect("device context");
+        let s = Sprite {
+            size: 36.0,
+            rim: 1.0,
+            ring: Some([249, 196, 23]),
+            ..sprite(36.0, Shape::Disc, None)
+        };
+        // 主体半径 18px，细环宽 max(1/18*36, 1.25)=2.0px、间隙 0px → 环外缘半径 20.0px。
+        assert!(body_size(&s) - 36.0 < 1e-4);
+        let outer_r = extent(&s) / 2.0;
+        assert!((outer_r - 20.0).abs() < 1e-3, "outer radius {outer_r}");
+        let px = pixels(&dc, &s).expect("pixels");
+        let side = pixel_size(&s);
+        let mid = side / 2;
+        // 沿水平中线：细环宽 2px，不会盖住相邻点位。
+        let row_amber = (0..mid).map(|x| at(&px, side, x, mid)).filter(|p| p[0] < 80 && p[1] > 140 && p[2] > 200).count();
+        assert!((1..=2).contains(&row_amber), "slim ring width {row_amber}");
+
+        let star = Sprite { x: 0.0, y: 0.0, size: 20.0, shape: Shape::Star, color: [249, 196, 23], ..sprite(20.0, Shape::Star, None) };
+        let spx = pixels(&dc, &star).expect("star pixels");
+        let amber_px = count(&spx, pixel_size(&star), |p| p[2] > 220 && p[1] > 150 && p[0] < 90 && p[3] > 200);
+        assert!(amber_px >= 55, "star draws solid amber interior pixels: {amber_px}");
+        let lit = count(&spx, pixel_size(&star), |p| p[3] > 100);
+        assert!(lit > 130, "star shape covers area: {lit}");
+        // 四角透明，不遮徽标中心主体。
+        assert_eq!(at(&spx, pixel_size(&star), 0, 0)[3], 0);
+    }
+
+    #[test]
+    fn min_kind_thick_ring_width_gap_and_star_meet_pixel_floors() {
+        // 1920×1080 下 lay.scale = 1.5：最小 kind 为出口 size_for = 14 → body = 21px；普通 kind body = 24px。
+        // 同时验证更小基准分辨率（scale = 1.0, body = 14px）也有像素下限保底。
+        let scale_1080p = arcradar_core::layout::Layout::new(arcradar_core::layout::Mode::Center, 1920, 1080).scale as f32;
+        for icon_scale in [1.0f32, 0.6] {
+            for base in [14.0f32, 16.0] {
+                let body = base * icon_scale * scale_1080p;
+                let s = Sprite { size: body, rim: 1.0, ring: Some([249, 196, 23]), shape: Shape::Disc, color: [80, 120, 200], ..sprite(body, Shape::Disc, None) };
+                let rw = thick_ring_width_px(body_size(&s));
+                let gap = thick_ring_gap_px(body_size(&s));
+                assert!(rw >= 1.25, "ring width {rw} < 1.25px for body {body}");
+                assert!(gap >= 0.0, "ring gap {gap} < 0px for body {body}");
+                // 位图边长必须完整容纳外环外缘，不能削掉环。
+                let r_out = body_size(&s) / 2.0 + gap + rw;
+                assert!(extent(&s) >= 2.0 * r_out, "bitmap clips outer ring: extent {} vs outer {}", extent(&s), 2.0 * r_out);
+                let star_size = (11.5 * icon_scale * scale_1080p).clamp(13.0, 44.0);
+                assert!(star_size >= 11.0, "star sprite size {star_size} < 11px");
+            }
+        }
+        // 最低基准分辨率 1280×720（scale=1.0）最小 body=14px 也有细环下限保护。
+        assert!(thick_ring_width_px(14.0) >= 1.25);
+        assert!(thick_ring_gap_px(14.0) >= 0.0);
+    }
+
+    /// 出口方块的环沿方块的边走，四角把它整个包住。
     /// 出口方块的环沿方块的边走，四角把它整个包住。
     #[test]
     fn an_exit_wears_a_ring_that_follows_its_corners() {

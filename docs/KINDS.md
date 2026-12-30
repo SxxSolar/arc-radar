@@ -46,8 +46,8 @@ v1 范围（containers / locations / nature / events 四个类别）的全部种
 
 | subcategory | 中文名 | 优先级 | 默认 | 颜色 | 依据 |
 |---|---|---|---|---|---|
-| `extraction` | 撤离点 | 0 | 开 | #35e06a | 已有 |
-| `hatch` | 奇袭者暗门 | 0 | 开 | #35e06a | 已有 |
+| `extraction` | 撤离点 | 0 | 关 | #35e06a | 已有 |
+| `hatch` | 奇袭者暗门 | 0 | 关 | #35e06a | 已有 |
 | `mast_lift` | 升降机 | 0 | 开 | #4cc9f0 | 已有（2026-12-15 用户反馈「与撤离点太像」→ 改成蓝色圆徽章，不再用白底绿环的出口样式） |
 | `locked_room` | 上锁的房间 | 1 | 开 | #ff4d4d | 已有 |
 | `supply_station` | 补给呼叫站 | 7 | 开 | #7cffb2 | 已有 |
@@ -120,4 +120,4 @@ v1 范围（containers / locations / nature / events 四个类别）的全部种
 - `antenna` 在两个类别里都叫「天线」：`events` 下 8 行全在太空港（掩码是位 0，或位 9 = 隐藏地堡），`locations` 下 1 行在蓝门。种类以 `(category, subcategory)` 区分。
 - ARC 残骸类容器（`android`、`arc_courier`、`arc_husk`、`arc_probe`、`baron_husk`、`deforester_husk`、`rocketeer_husk`、`wasp_husk`）点位数量较多且与核心战利品相关性较低，默认关。
 - 官方物品表里的 ARC 单位叫法：`rocketeer` 有「“火箭手”引擎」「火箭手模型」；`wasp` 有「“黄蜂”引擎」「“马蜂”引擎」两组，条目里没有字段说明哪个是 Wasp；`arc_courier`、`arc_probe`、`android`、`baron_husk`、`deforester_husk` 在物品表里找不到对应单位名。
-- 默认开的 15 个种类全部是已有译名。2026-12-15：`locations/fuel-cell` 由默认关改为默认开（用户实测反馈：常规解密材料必须点「全部」才显示）。
+- 默认开的 14 个种类全部是已有译名。2026-12-15：`locations/fuel-cell` 由默认关改为默认开；后续更新中 `locations/extraction`（撤离点）与 `locations/hatch`（暗门）改为默认关——游戏地图已有醒目的原生标记，避免叠加重复图标，需要时可在「地点」类型列表手动开启。

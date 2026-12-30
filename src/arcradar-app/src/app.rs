@@ -6,7 +6,7 @@
 //!
 //! 点位数据：随数据包分发的离线点位。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -34,11 +34,12 @@ use windows::Win32::UI::HiDpi::{
     GetAwarenessFromDpiAwarenessContext, GetDpiAwarenessContextForProcess,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SW_SHOWNORMAL};
 use windows::core::PCWSTR;
 
 use crate::capture::{DesktopDup, GdiCapture, OutputInfo, bgr_from_bgra};
-use crate::event_hud::{self, FOLLOW_CATALOG, HudInput, HudLayout, HudState, ReminderTracker};
+use crate::event_hud::{self, FOLLOW_CATALOG, ReminderTracker};
 use crate::overlay::{Overlay, Scene};
 use crate::render::{self, SceneInput, ToolbarAction};
 use crate::guidance::{self, Facts, Probe};
@@ -445,7 +446,6 @@ fn hotkey_specs(config: &Config) -> Vec<HotkeySpec> {
         HotkeySpec::new(HotkeyAction::TogglePanel, &config.hotkeys.toggle_panel),
         HotkeySpec::new(HotkeyAction::CyclePreset, &config.hotkeys.cycle_preset),
         HotkeySpec::new(HotkeyAction::ToggleEventHud, &config.hotkeys.toggle_event_hud),
-        HotkeySpec::new(HotkeyAction::ToggleEventHudLock, &config.hotkeys.toggle_event_hud_lock),
     ]
 }
 
@@ -465,6 +465,74 @@ fn rect_json(r: Rect) -> serde_json::Value {
     serde_json::json!([r.x0, r.y0, r.x1, r.y1])
 }
 
+/// 顶部窄工具条按钮对应的纯开关状态转换（不依赖窗口与全局状态，供单测直接验证持久化结果）：
+/// - `PresetDefault`：清空 `session_kinds` 并应用内置「默认」预设，恢复 `default_on` 的 14 个种类；
+/// - `SelectAll`：`session_kinds` 全部置 `true` 并写入 `config.session_kinds`（保证后续 `kinds_with` 全部解析为 `true`）；
+/// - `SelectNone`：`session_kinds` 全部置 `false` 并写入 `config.session_kinds`（同时抑制活动专属自动叠加）；
+/// - `QuickKind(cat, sub)`：只翻转该 `category/subcategory` 这一个 kind 的开关，其它种类保持不变；
+/// - `Category(_)`：只改变类型小下拉展开态，绝不改变 `session_kinds` 或 `config`。
+///
+/// 返回是否改动了种类开关（`Category` 返回 `false`，调用方据此决定是否需要落盘）。
+fn apply_kind_action(
+    action: ToolbarAction,
+    kinds: &KindTable,
+    ke: Option<&arcradar_core::markers::KindEvents>,
+    current_ui: &[bool],
+    session: &mut SessionKinds,
+    config: &mut Config,
+    preset: &mut String,
+    manual_event_off: &mut HashSet<u16>,
+) -> bool {
+    match action {
+        ToolbarAction::PresetDefault => {
+            session.clear();
+            let _ = config.apply_preset("默认");
+            preset.clear();
+            preset.push_str(&config.current_preset().unwrap_or_else(|| "默认".to_string()));
+            config.remember_session_kinds(session);
+            // 活动专属手动覆盖也清回未干预状态（活动专属自动叠加按会话默认规则恢复）。
+            manual_event_off.clear();
+            true
+        }
+        ToolbarAction::SelectAll | ToolbarAction::SelectNone => {
+            let on = action == ToolbarAction::SelectAll;
+            session.set_all_state(kinds, on);
+            config.remember_session_kinds(session);
+            *preset = config.current_preset().unwrap_or_else(|| render::PRESET_CUSTOM.to_string());
+            // 「全关」时显式压掉全部活动专属自动叠加；「全选」时放开玩家手动关闭记录（exclusive 种类的全选是玩家明确要全开）。
+            if !on {
+                for (i, k) in (0..kinds.len()).filter_map(|i| kinds.get(i as u16).map(|k| (i, k))) {
+                    let exclusive = ke.map(|ke| ke[i].exclusive()).unwrap_or(k.category == "events");
+                    if exclusive || k.category == "events" {
+                        manual_event_off.insert(i as u16);
+                    }
+                }
+            } else {
+                manual_event_off.clear();
+            }
+            true
+        }
+        ToolbarAction::QuickKind(cat, sub) => {
+            let Some(id) = kinds.id_of(cat, sub) else { return false };
+            let cur_on = current_ui.get(usize::from(id)).copied().unwrap_or(false);
+            let new_on = !cur_on;
+            session.set_kind(kinds, id, new_on);
+            config.remember_session_kinds(session);
+            *preset = config.current_preset().unwrap_or_else(|| render::PRESET_CUSTOM.to_string());
+            let exclusive = ke.map(|ke| ke[usize::from(id)].exclusive()).unwrap_or(cat == "events");
+            if exclusive || cat == "events" {
+                if new_on {
+                    manual_event_off.remove(&id);
+                } else {
+                    manual_event_off.insert(id);
+                }
+            }
+            true
+        }
+        ToolbarAction::Category(_) => false,
+    }
+}
+
 /// 本进程的 DPI 感知级别，取系统报告的值。
 fn dpi_awareness() -> &'static str {
     // SAFETY：两次调用都只读取本进程自己的状态，不取得任何所有权。
@@ -479,15 +547,6 @@ fn dpi_awareness() -> &'static str {
     } else {
         "unknown"
     }
-}
-
-/// JSON 文档开头附近的数值字段（`"fetched": 123.0`），不解析整个文件就读出来。
-fn header_number(text: &str, key: &str) -> Option<f64> {
-    let head = &text[..text.len().min(512)];
-    let at = head.find(&format!("\"{key}\""))? + key.len() + 2;
-    let rest = head[at..].trim_start().strip_prefix(':')?.trim_start();
-    let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e' || c == 'E' || c == '+'))?;
-    rest[..end].parse().ok()
 }
 
 /// 一张地图的点位：**只读离线数据**（`cn/<map>.cn`）。
@@ -695,7 +754,6 @@ struct SeenEvent {
 struct KindCounts {
     map: String,
     layer: u32,
-    rows: usize,
     bits: Vec<u8>,
     counts: Vec<u32>,
     /// 每个种类涉及哪些事件、各带多少点（[`arcradar_core::markers::kind_events`]）；
@@ -740,27 +798,38 @@ pub struct App {
     pub toolbar: Option<Overlay>,
     /// 上次绘制的工具栏，用来判断点击落在哪个控件上。
     toolbar_layout: Option<render::Toolbar>,
-    /// 工具栏下方的种类选择器：它自己接管点击的窗口，只在某个分类展开时存在。
+    /// 工具条正下方悬停展开的类型选择小下拉窗口（平时隐藏并完全穿透）。
     kind_list: Option<Overlay>,
-    /// 常驻事件悬浮窗：独立显隐、独立于地图开关，不受 `offscreen` 影响。
-    event_hud: Option<Overlay>,
-    event_hud_layout: Option<HudLayout>,
-    hud_state: HudState,
+    /// 右下角常驻活动排期卡片窗口（F8 控制显隐，悬停进入时才接收点击）。
+    activity_win: Option<Overlay>,
+    /// 上次绘制的右下角活动排期卡片，用来判断点击落在哪一行活动上。
+    activity_layout: Option<render::Dropdown>,
+    /// 类型入口悬停展开与窄工具条显隐的纯逻辑状态。
+    menu: render::MenuState,
     hud_reminders: ReminderTracker,
-    /// 拖动尚未抬键落盘的最新位置。
-    hud_drag_pending: Option<(i32, i32)>,
-    /// 上次绘制的选择器，用来判断点击落在哪个种类上。
-    kind_list_layout: Option<render::KindList>,
-    /// 选择器展开着的那个分类（`None`：选择器已收起）。
-    kind_list_category: Option<render::Category>,
-    /// 从工具栏与种类选择器做出的手动种类开关：叠在配置的开关之上，并随配置保存，
-    /// 所以跨地图与重启保留，直到预设轮换或「恢复预设」把它们清掉。
+    /// 上次绘制的类型选择小下拉，用来判断点击落在哪一行或「全开/全关」按钮上。
+    dropdown_layout: Option<render::Dropdown>,
+    /// 上次记录的类型小下拉与入口合并矩形（输出像素），供主循环判断光标是否移出。
+    last_union_rect: Option<Rect>,
+    /// 鼠标左键上一拍是否按下（检测按下边沿实现「点击下拉外部立即收起」且不吞游戏点击）。
+    prev_lbutton_down: bool,
+    prev_esc_down: bool,
+    /// 手动关掉的专属种类 id：活动自动叠加不覆盖玩家显式关闭。
+    manual_event_off: HashSet<u16>,
+    /// 会话级「特殊活动」总开关：默认 true 自动叠加专属点，点击后切 false 抑制自动叠加。
+    event_auto_master: bool,
+    /// 会话活动自动叠加的种类缓存（地图、图层、active_bits、schedule 时间变化时重算）。
+    auto_kinds: Vec<bool>,
+    auto_kinds_stamp: Option<(Option<String>, u32, Vec<u8>, bool)>,
+    /// 从工具栏、资源组与种类子列表做出的手动种类开关：叠在配置的开关之上并随配置保存。
     session_kinds: SessionKinds,
-    /// 当前生效的预设，即工具栏上显示的那个。
+    /// 当前生效的预设名，或会话「活动优先」/「自定」标记。
     preset: String,
     /// 截屏：桌面复制会话，带 GDI 兜底。
     pub capture: Capture,
+    /// `F9`：点位叠加层开关。
     pub show_overlay: bool,
+    /// 是否显示顶部窄工具条（与 `menu.toolbar_visible` 同步，供外部查询）。
     pub show_toolbar: bool,
     pub quitting: Arc<AtomicBool>,
     /// 启动以来处理过的帧数。
@@ -1057,13 +1126,18 @@ impl App {
             toolbar,
             toolbar_layout: None,
             kind_list: None,
-            event_hud: None,
-            event_hud_layout: None,
-            hud_state: HudState::default(),
+            activity_win: None,
+            activity_layout: None,
+            menu: render::MenuState::default(),
             hud_reminders,
-            hud_drag_pending: None,
-            kind_list_layout: None,
-            kind_list_category: None,
+            dropdown_layout: None,
+            last_union_rect: None,
+            prev_lbutton_down: false,
+            prev_esc_down: false,
+            manual_event_off: HashSet::new(),
+            event_auto_master: true,
+            auto_kinds: Vec::new(),
+            auto_kinds_stamp: None,
             session_kinds,
             preset,
             capture,
@@ -1165,10 +1239,9 @@ impl App {
                 self.check_hdr();
             }
             if now >= next_hud_tick {
-                // 每秒 tick 一次：倒计时刷新（Scene 哈希不变时 Overlay 跳过 present）+ 关注提醒检查。
-                // 即使地图未打开、叠加层没有新帧也照常执行。
+                // 每秒 tick 一次：关注提醒检查（即使没开地图也照常弹系统通知）+ 开地图时刷新活动倒计时胶囊。
                 next_hud_tick = now + Duration::from_secs(1);
-                self.tick_event_hud_redraw_and_remind();
+                self.tick_reminders_and_countdown();
             }
             if now >= next_status {
                 next_status = now + Duration::from_secs(1);
@@ -1182,15 +1255,19 @@ impl App {
                 }
                 // 种类选择器在点位层之后置顶：它创建得更晚，否则叠加层重新置顶时
                 // 徽标会盖住列表（用户反馈，2026-12-15）。
-                for w in [self.overlay.as_ref(), self.toolbar.as_ref(), self.kind_list.as_ref(), self.event_hud.as_ref()]
+                for w in [self.overlay.as_ref(), self.toolbar.as_ref(), self.kind_list.as_ref(), self.activity_win.as_ref()]
                     .into_iter()
                     .flatten()
                 {
-                    if !w.is_offscreen() && !w.is_hud_hidden() {
+                    if !w.is_offscreen() {
                         w.retop();
                     }
                 }
             }
+
+            // 每个循环节拍都做鼠标位置轮询（穿透态收不到 WM_MOUSEMOVE，必须主动 GetCursorPos）与外部点击/ESC 检测。
+            self.tick_mouse_interaction();
+            self.on_toolbar_input();
 
             let mut wait = if self.map_open {
                 let (wait, took) = self.step_open(slow);
@@ -1199,15 +1276,16 @@ impl App {
             } else {
                 self.step_idle()
             };
-            // 确保空闲时不因 `IDLE_NO_FRAME_PERIOD` 睡过下一秒倒计时 tick。
+            if self.map_open && self.menu.category().is_some() {
+                // 类型小下拉展开时保证 25ms 内能响应 400ms 移出收起（不依赖桌面帧变化）。
+                wait = wait.min(25);
+            }
             let hud_left = next_hud_tick.saturating_duration_since(Instant::now());
             let hud_wait_ms = hud_left.as_millis().max(1) as u32;
             wait = wait.min(hud_wait_ms);
             for ev in self.shell.pump(wait) {
                 self.on_event(ev);
             }
-            self.on_toolbar_clicks();
-            self.on_event_hud_input();
         }
         Ok(started)
     }
@@ -1605,306 +1683,29 @@ impl App {
         let _ = layer;
     }
 
-    /// 投影点位并绘制场景。
-    fn draw(&mut self, out: &Frame) {
-        self.last_draw = Instant::now();
-        self.last_panels = out.panels;
-        if !self.show_overlay {
-            self.hide_overlays();
-            return;
-        }
-        let (Some(lay), Some(panels), Some(transform), Some(geo)) = (
-            self.engine.layout(),
-            out.panels,
-            self.engine.transform(),
-            self.engine.geo(),
-        ) else {
-            // 什么都放不了。单独一次门控落空时引擎仍带着它的变换保持锁定，而那一帧屏幕
-            // 没有变化，所以屏幕上的内容仍然是对的。没有变换——跟踪丢失，或者还没锁定
-            // ——屏幕上的点位属于地图原先所在的位置：FR-3 要求在重新锁定之前把它们撤下，
-            // 而不是留在地图已经移开的地方。
-            if self.engine.transform().is_none() {
-                self.clear_overlay();
-                self.draw_recognition();
-            }
-            return;
-        };
-        let key = self.engine.key().unwrap_or_default().to_string();
-        let (map, layer) = key_parts(&key).map(|(m, l)| (m.to_string(), l)).unwrap_or_default();
-        let (set, schedule) = match self.data.lock() {
-            Ok(d) => (d.markers.get(&map).cloned(), d.schedule.clone()),
-            Err(_) => (None, None),
-        };
-        let now_ms = match &schedule {
-            Some(s) if s.reachable => s.server_time_ms + ((now() - s.fetched) * 1000.0) as i64,
-            _ => (now() * 1000.0) as i64,
-        };
-        // 排期里有、但离线点位数据不认识的事件：它们只显示常驻点位，并且每次地图会话
-        // 只说明一次，而不是靠猜（`data-layer` 的 `event-source`）。
-        let unknown: Vec<String> = schedule.as_ref().map(|s| s.unknown_names(&map, now_ms)).unwrap_or_default();
-        if unknown != self.logged_unknown_names {
-            if !unknown.is_empty() {
-                info!("{map}：事件 {} 在离线点位数据里没有对应，只显示常驻点位", unknown.join("、"));
-            }
-            self.logged_unknown_names = unknown;
-        }
-        // 图例的事件行，如果点名了本地图事件表认识的事件，就是这一局实际有的事件；
-        // 排期里的轮换条目是兜底。
-        let seen_cn: Option<String> = self.seen_event.as_ref().filter(|s| s.map == map).map(|s| s.cn_name.clone());
-        let active_bits: Vec<u8> = match self.seen_event.as_ref().filter(|s| s.map == map) {
-            Some(s) => s.bits.clone(),
-            None => schedule.as_ref().map(|s| s.active_bits(&map, now_ms)).unwrap_or_default(),
-        };
-        let mouse = self.last_mouse.and_then(|(x, y)| {
-            let (mx, my) = (x - self.output.rect.left, y - self.output.rect.top);
-            (mx >= 0 && my >= 0 && mx < self.output.width() as i32 && my < self.output.height() as i32)
-                .then_some((mx as f32, my as f32))
-        });
-        let (enabled, explicit) = self.config.kinds_with(&self.pack.kinds, self.session_kinds.switches());
-        let input = SceneInput {
-            lay: &lay,
-            panels: &panels,
-            transform: &transform,
-            geo: &geo,
-            map: &map,
-            layer,
-            set: set.as_deref(),
-            kinds: &self.pack.kinds,
-            enabled: &enabled,
-            explicit: &explicit,
-            active_bits: &active_bits,
-            config: &self.config,
-            show_markers: true,
-            mouse,
-        };
-        let result = render::build(&input);
-        if result.unknown_bits != self.logged_unknown {
-            if !result.unknown_bits.is_empty() {
-                info!("{map}：点位事件条件里有事件表不认识的位 {:?}，相关点位照常显示", result.unknown_bits);
-            }
-            self.logged_unknown = result.unknown_bits;
-        }
-        if result.dropped > 0 && result.dropped != self.logged_dropped {
-            info!(
-                "{map}：点位超过上限 {}，按优先级从低到高丢弃了 {} 格",
-                self.config.max_markers,
-                result.dropped
-            );
-        }
-        self.logged_dropped = result.dropped;
-        debug!(
-            "scene: {} selected ({} the current mode's own), {} drawn, {} sprites, {} texts, {} rings; map window {:?}, toolbar {:?}",
-            result.selected,
-            result.mode_specific,
-            result.drawn,
-            result.scene.sprites.len(),
-            result.scene.texts.len(),
-            result.scene.strokes.len(),
-            panels.window,
-            self.toolbar_layout.as_ref().map(|t| t.rect)
-        );
-        // 工具栏左侧主标题固定为地图中文名；活动名显示在副标题状态区，不再顶掉地图名。
-        let map_zh = self.pack.manifest.maps.get(&map).map(|d| d.zh.as_str()).unwrap_or("离线地图");
-        let tag = render::mode_tag_named(map_zh, &map, seen_cn.as_deref(), schedule.as_deref(), now_ms);
-        self.last_mode = Some(tag.clone());
-        self.own = SelfCapture::default();
-        if let Some(o) = self.overlay.as_mut() {
-            o.show();
-            if let Err(e) = o.render(&result.scene) {
-                warn!("叠加层绘制失败：{e}");
-            }
-            self.own = o.last_scene_rects();
-        }
-        self.draw_toolbar(&lay, &tag, &enabled, None);
-        self.draw_kind_list(&lay, &enabled, set.as_deref(), &map, layer, &active_bits, schedule.as_deref(), now_ms);
+    /// 当前引擎布局（地图开着但尚未锁定时引擎已有 layout；未开门时退到输出主候选布局）。
+    fn ui_layout(&self) -> Layout {
+        self.engine.layout().unwrap_or_else(|| {
+            *arcradar_core::engine::layouts(self.output.width() as i32, self.output.height() as i32)
+                .first()
+                .unwrap_or(&Layout::new(arcradar_core::layout::Mode::Center, self.output.width() as i32, self.output.height() as i32))
+        })
     }
 
-    /// 开始一轮找参考图：地图打开，或锁定丢失之后。状态从头算起。
-    fn begin_search(&mut self) {
-        self.search_since = Some(Instant::now());
-        self.swept = false;
-        self.recognition_failed = false;
+    /// 当前图层中文名：取 `manifest.maps[map].layers[index].name`（蓝门 layer 1 = 地表、layer 0 = 地下）。
+    fn layer_name_of(&self, map: &str, layer: u32) -> String {
+        self.pack
+            .manifest
+            .maps
+            .get(map)
+            .and_then(|d| d.layers.iter().find(|l| l.index == layer))
+            .map(|l| l.name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "当前图层".to_string())
     }
 
-    /// 锁定完成：识别状态不再适用。
-    fn end_search(&mut self) {
-        self.search_since = None;
-        self.swept = false;
-        self.recognition_failed = false;
-    }
-
-    /// 门控成立而引擎还没有可用的变换：地图上一个点位都没有，工具栏只说识别状态。
-    ///
-    /// 冷启动锁定实测 1.2–4.3 秒，这段时间里托盘提示是唯一的状态，而全屏游戏下看不见托盘。
-    fn draw_recognition(&mut self) {
-        let Some(lay) = self.engine.layout() else { return };
-        let elapsed = self.search_since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
-        let state = render::recognition(elapsed, self.swept);
-        // 状态只朝一个方向走：这一轮里 `swept` 只会被置真、已过的时间只增不减，所以一旦失败
-        // 就不会再回到「识别中」，画面也不会在两个文案之间重排。失败只写一次日志。
-        if state == render::Recognition::Failed && !self.recognition_failed {
-            self.recognition_failed = true;
-            let why = if self.swept { "全部参考图均未匹配" } else { "超时" };
-            warn!("识别失败（{why}）：已找 {elapsed:.1?} 仍无可用参考图");
-        }
-        // 地图上还没有点位可看，这时展开的种类选择器只会是一个空的计数表：收起来。
-        if self.kind_list_category.is_some() {
-            self.kind_list_category = None;
-            self.kind_list_layout = None;
-            if let Some(w) = self.kind_list.as_mut() {
-                w.hide();
-            }
-        }
-        let (enabled, _) = self.config.kinds_with(&self.pack.kinds, self.session_kinds.switches());
-        let tag = (String::new(), String::new(), false);
-        self.draw_toolbar(&lay, &tag, &enabled, Some(state));
-    }
-
-    /// 把工具栏画进它自己的窗口，并把它的矩形作为叠加层自己画的内容报给引擎。
-    ///
-    /// 工具条显示地图模式有什么、种类怎么开关；这些都不取决于地图在哪里，
-    /// 所以这个矩形只由输出尺寸决定。
-    fn draw_toolbar(&mut self, lay: &Layout, tag: &(String, String, bool), enabled: &[bool], recognition: Option<render::Recognition>) {
-        let Some(bar) = self.toolbar.as_mut() else { return };
-        if !self.show_toolbar {
-            bar.hide();
-            return;
-        }
-        let (mode, status, own) = tag;
-        let built = render::toolbar(&render::ToolbarInput {
-            lay,
-            mode,
-            status,
-            own: *own,
-            categories: render::category_counts(&self.pack.kinds, enabled),
-            preset: &self.preset,
-            icon_scale: self.config.icon_scale,
-            badge_alpha: self.config.badge_alpha,
-            recognition,
-        });
-        bar.show();
-        if let Err(e) = bar.render(&built.scene) {
-            warn!("工具栏绘制失败：{e}");
-        }
-        self.own.filled.push(built.rect);
-        if self.toolbar_layout.is_none() {
-            debug!("工具栏控件：{:?}", built.controls());
-        }
-        self.toolbar_layout = Some(built);
-    }
-
-    /// 把两个叠加层窗口从屏幕上撤下：地图关闭，或者正在退出。
-    fn hide_overlays(&mut self) {
-        if let Some(o) = self.overlay.as_mut() {
-            o.hide();
-        }
-        if let Some(t) = self.toolbar.as_mut() {
-            t.hide();
-        }
-        if let Some(t) = self.kind_list.as_mut() {
-            t.hide();
-        }
-        // 屏幕上已经没有叠加层的任何内容，所以也不再有任何东西被报为它自己画的。
-        self.own = SelfCapture::default();
-        self.toolbar_layout = None;
-        self.kind_list_layout = None;
-        self.kind_list_category = None;
-    }
-
-    /// 工具栏下方的种类选择器：为展开的分类构建，并显示在它自己接管点击的窗口里；
-    /// 一旦没有分类展开，窗口就隐藏。
-    #[allow(clippy::too_many_arguments)]
-    fn draw_kind_list(
-        &mut self,
-        lay: &Layout,
-        enabled: &[bool],
-        set: Option<&MarkerSet>,
-        map: &str,
-        layer: u32,
-        active_bits: &[u8],
-        schedule: Option<&Schedule>,
-        now_ms: i64,
-    ) {
-        let Some(category) = self.kind_list_category else {
-            if let Some(w) = self.kind_list.as_mut() {
-                w.hide();
-            }
-            self.kind_list_layout = None;
-            return;
-        };
-        // 每种类当前有多少点位：输入不变时不重算。点位数据很大，而这一份只在选择器开着时用。
-        let fresh = self.kind_counts.as_ref().is_some_and(|c| {
-            c.map == map
-                && c.layer == layer
-                && c.bits == active_bits
-                && Some(c.rows) == set.map(|s| s.rows.len())
-        });
-        if !fresh {
-            self.kind_counts = set.map(|s| KindCounts {
-                map: map.to_string(),
-                layer,
-                rows: s.rows.len(),
-                bits: active_bits.to_vec(),
-                counts: render::kind_row_counts(s, &self.pack.kinds, layer, active_bits),
-                events: arcradar_core::markers::kind_events(s, &self.pack.kinds, layer),
-            });
-        }
-        let (counts, kind_events) = self
-            .kind_counts
-            .as_ref()
-            .map(|c| (c.counts.as_slice(), &c.events))
-            .unzip();
-        let list = render::kind_list(&render::KindListInput {
-            lay,
-            category,
-            kinds: &self.pack.kinds,
-            enabled,
-            counts,
-            events: kind_events,
-            map,
-            active_bits,
-            schedule,
-            now_ms,
-        });
-        // 这个窗口沿用了第一个展开的分类的尺寸。另一个分类可能需要更多行——为 自然物
-        // （6 行）建的窗口在底部裁掉了 容器（15 行）（用户反馈，2026-12-15）——
-        // 所以矩形变化时会重建窗口。
-        if let Some(w) = self.kind_list.as_ref() {
-            let r = w.rect;
-            let (ox, oy) = (self.output.rect.left, self.output.rect.top);
-            if (r.left - ox, r.top - oy, r.right - ox, r.bottom - oy)
-                != (list.rect.x0, list.rect.y0, list.rect.x1, list.rect.y1)
-            {
-                self.kind_list = None;
-            }
-        }
-        if self.kind_list.is_none() {
-            match Overlay::create_toolbar(self.capture.device(), self.output.rect, list.rect) {
-                Ok(w) => self.kind_list = Some(w),
-                Err(e) => {
-                    warn!("种类列表窗口创建失败：{e}");
-                    self.kind_list_category = None;
-                    return;
-                }
-            }
-        }
-        let Some(w) = self.kind_list.as_mut() else { return };
-        w.show();
-        if let Err(e) = w.render(&list.scene) {
-            warn!("种类列表绘制失败：{e}");
-        }
-        self.own.filled.push(list.rect);
-        self.kind_list_layout = Some(list);
-    }
-
-    /// 上一个节拍以来工具栏窗口接到的点击：切换它们落在的东西。
-    /// 当前识别到的地图 id（仅本地图引擎处于锁定/可用状态、且确为本地图打开时的参考图）。
-    fn current_map_id(&self) -> Option<String> {
-        if !self.map_open {
-            return None;
-        }
-        let key = self.engine.key()?;
-        key_parts(key).map(|(m, _)| m.to_string())
+    fn map_zh_owned(&self, map: &str) -> String {
+        self.pack.manifest.maps.get(map).map(|d| d.zh.clone()).unwrap_or_else(|| "离线地图".to_string())
     }
 
     fn current_schedule_now_ms(schedule: Option<&Schedule>) -> i64 {
@@ -1914,27 +1715,19 @@ impl App {
         }
     }
 
-    fn map_zh_of(&self, map: &str) -> String {
-        self.pack.manifest.maps.get(map).map(|d| d.zh.clone()).unwrap_or_else(|| map.to_string())
+    fn schedule_and_now(&self) -> (Option<Arc<Schedule>>, i64) {
+        match self.data.lock() {
+            Ok(d) => {
+                let ms = Self::current_schedule_now_ms(d.schedule.as_deref());
+                (d.schedule.clone(), ms)
+            }
+            Err(_) => (None, (now() * 1000.0) as i64),
+        }
     }
 
-    fn work_areas(&self) -> Vec<(i32, i32, i32, i32)> {
-        crate::capture::list_outputs()
-            .map(|list| {
-                list.into_iter()
-                    .map(|o| (o.rect.left, o.rect.top, o.rect.right, o.rect.bottom))
-                    .collect()
-            })
-            .unwrap_or_else(|_| vec![(self.output.rect.left, self.output.rect.top, self.output.rect.right, self.output.rect.bottom)])
-    }
-
-    /// 每秒一次的悬浮窗 tick：刷新倒计时（无论地图开没开）并检查关注事件提醒。
-    pub fn tick_event_hud_redraw_and_remind(&mut self) {
-        let schedule = match self.data.lock() {
-            Ok(d) => d.schedule.clone(),
-            Err(_) => None,
-        };
-        let now_ms = Self::current_schedule_now_ms(schedule.as_deref());
+    /// 每秒一次：后台关注事件提前提醒（不开地图也照常弹系统通知）+ 开地图时刷新倒计时胶囊。
+    pub fn tick_reminders_and_countdown(&mut self) {
+        let (schedule, now_ms) = self.schedule_and_now();
         let pack = self.pack.clone();
         let map_zh = move |m: &str| pack.manifest.maps.get(m).map(|d| d.zh.clone()).unwrap_or_else(|| m.to_string());
         let notes = self.hud_reminders.due_reminders(
@@ -1954,349 +1747,750 @@ impl App {
             self.state.reminded_events = keys;
             self.save_state();
         }
-        self.draw_event_hud(true);
-    }
-
-    /// 构建并渲染事件悬浮窗。`every_second` 为 true 时表示倒计时 tick；false 为事件触发的即时刷新。
-    pub fn draw_event_hud(&mut self, _every_second: bool) {
-        if !self.hud_state.visible {
-            if let Some(w) = self.event_hud.as_mut() {
-                w.set_hud_hidden(true);
-            }
-            self.sync_hud_menu();
-            return;
+        if self.map_open {
+            // 倒计时胶囊每秒刷新（Overlay 按 Scene 内容哈希决定是否重绘）。
+            self.dirty = true;
+            self.redraw_open_overlays();
         }
-        let map = self.current_map_id();
-        let seen: Option<(&str, &str, &[u8])> = self
-            .seen_event
-            .as_ref()
-            .and_then(|s| {
-                // 只在地图匹配时传本局图例；未进图时 seen_event 已被清空。
-                map.as_deref().filter(|m| s.map == *m).map(|_| (s.map.as_str(), s.cn_name.as_str(), s.bits.as_slice()))
-            });
-        let (schedule, now_ms) = match self.data.lock() {
-            Ok(d) => {
-                let ms = Self::current_schedule_now_ms(d.schedule.as_deref());
-                (d.schedule.clone(), ms)
-            }
-            Err(_) => (None, (now() * 1000.0) as i64),
-        };
-        let layout = event_hud::build_layout(&HudInput {
-            map: map.as_deref(),
-            seen_event: seen,
-            schedule: schedule.as_deref(),
-            now_ms,
-            followed: &self.config.event_hud.followed,
-            unlocked: self.hud_state.unlocked,
-            map_zh: &|m| self.map_zh_of(m),
-        });
-
-        // 固定外框尺寸：未用到的底部区域在 DirectComposition 预乘 alpha 下完全透明，不产生视觉边距；
-        // 内容增减不销毁重建窗口，从而避免频繁创建 D2D/DComp 表面并保证 LWA_ALPHA 状态稳定。
-        const FIXED_H: i32 = 480;
-        // 位置一次算好再移动窗口：地图窗口开着（含重锁中 map 暂为 None）时沿用地图内默认锚点，
-        // 避免识别瞬时丢失导致悬浮窗在图例旁与桌面默认位之间来回跳；地图窗口关闭（回桌面）后
-        // 一次切到桌面安全默认位。用户拖过的 position 为 Some 时两种状态位置都不变。
-        let pos = {
-            let r = self.output.rect;
-            let map_window_open = self.map_open;
-            let screen = (r.left, r.top, r.right, r.bottom);
-            let map_window = self.last_panels.map(|p| (p.window.x0 + r.left, p.window.y0 + r.top, p.window.x1 + r.left, p.window.y1 + r.top));
-            let legend = self.last_panels.and_then(|p| p.legend).map(|l| {
-                (l.left + r.left, l.top + r.top, l.left + r.left + 240, l.bottom + r.top)
-            });
-            event_hud::hud_position(
-                self.config.event_hud.position,
-                map_window_open,
-                screen,
-                map_window,
-                legend,
-                &self.work_areas(),
-                layout.width,
-                FIXED_H,
-            )
-        };
-
-        if self.event_hud.is_none() {
-            match Overlay::create_event_hud(
-                self.capture.device(),
-                pos,
-                layout.width,
-                FIXED_H,
-                self.hud_state.visible,
-                self.hud_state.unlocked,
-                self.config.event_hud.opacity,
-            ) {
-                Ok(w) => self.event_hud = Some(w),
-                Err(e) => {
-                    warn!("事件悬浮窗创建失败：{e}");
-                    return;
-                }
-            }
-        }
-        if let Some(w) = self.event_hud.as_mut() {
-            let (cx, cy) = (w.rect.left, w.rect.top);
-            if (cx, cy) != pos {
-                w.set_hud_position(pos.0, pos.1);
-            }
-            w.set_hud_content_height(layout.height);
-            w.set_hud_hidden(false);
-            if let Err(e) = w.render(&layout.scene) {
-                warn!("事件悬浮窗绘制失败：{e}");
-            }
-        }
-        self.event_hud_layout = Some(layout);
         self.sync_hud_menu();
     }
 
-    /// 把当前悬浮窗显隐/解锁/不透明度/关注列表同步给托盘菜单勾选状态。
-    pub fn sync_hud_menu(&self) {
-        self.shell.set_hud_menu_state(HudMenuState {
-            visible: self.hud_state.visible,
-            unlocked: self.hud_state.unlocked,
-            opacity: self.config.event_hud.opacity,
-            followed: self.config.event_hud.followed.clone(),
-        });
-    }
-
-    pub fn toggle_event_hud_visible(&mut self) {
-        self.hud_state.toggle_visible();
-        info!("事件悬浮窗 {}", if self.hud_state.visible { "显示" } else { "隐藏" });
-        if !self.hud_state.visible {
-            if let Some(w) = self.event_hud.as_mut() {
-                w.set_hud_hidden(true);
-            }
-            self.event_hud_layout = None;
-        }
-        self.draw_event_hud(false);
-    }
-
-    pub fn toggle_event_hud_unlock(&mut self) {
-        let unlocked = self.hud_state.toggle_unlock();
-        if let Some(w) = self.event_hud.as_mut() {
-            w.set_hud_unlocked(unlocked);
-        }
-        info!("事件悬浮窗解锁移动位置：{}（点击穿透：{}）", if unlocked { "开" } else { "关" }, if self.hud_state.click_through() { "是" } else { "否" });
-        self.draw_event_hud(false);
-    }
-
-    pub fn set_event_hud_opacity_pct(&mut self, pct: u8) {
-        let alpha = (pct as f64 / 100.0).clamp(arcradar_core::config::HUD_OPACITY_MIN, arcradar_core::config::HUD_OPACITY_MAX);
-        self.config.event_hud.opacity = alpha;
-        if let Some(w) = self.event_hud.as_mut() {
-            w.set_hud_opacity(alpha);
-        }
-        self.save_config();
-        self.draw_event_hud(false);
-        info!("事件悬浮窗不透明度 {:.0}%", alpha * 100.0);
-    }
-
-    pub fn toggle_event_hud_follow(&mut self, canonical: &str) {
-        let on = event_hud::toggle_followed(&mut self.config.event_hud.followed, canonical);
-        self.save_config();
-        self.draw_event_hud(false);
-        info!("关注事件 {}：{}", event_hud::event_label(canonical, ""), if on { "开" } else { "关" });
-    }
-
-    fn on_event_hud_input(&mut self) {
-        // 拖动位移：只在解锁态有效，内存即时更新；拖动结束（松开左键且无新位移）再落盘一次。
-        let moves = self.event_hud.as_mut().map(|w| w.take_hud_moves()).unwrap_or_default();
-        if !moves.is_empty() && self.hud_state.accepts_input() {
-            if let Some(&last) = moves.last() {
-                self.config.event_hud.position = Some([last.0, last.1]);
-                self.hud_drag_pending = Some(last);
-            }
-        }
-        if let Some(pending) = self.hud_drag_pending {
-            let lbutton_down = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON.0 as i32) } < 0;
-            if moves.is_empty() && !lbutton_down {
-                self.hud_drag_pending = None;
-                if self.config.event_hud.position != Some([pending.0, pending.1]) {
-                    self.config.event_hud.position = Some([pending.0, pending.1]);
-                }
-                self.save_config();
-            }
-        }
-
-        // 点击事件行：只在「显示且解锁」时生效，切换该行的关注状态。
-        let clicks: Vec<(i32, i32)> = self.event_hud.as_ref().map(|w| w.take_clicks()).unwrap_or_default();
-        if clicks.is_empty() || !self.hud_state.accepts_input() {
+    /// 立即用当前引擎状态重画一次点位、主状态条/抽屉和下拉面板（用于热键、点击、悬停状态变化后即时响应，
+    /// 不必等引擎下一帧）。
+    fn redraw_open_overlays(&mut self) {
+        if !self.map_open {
             return;
         }
-        let targets: Vec<String> = self
-            .event_hud_layout
-            .as_ref()
-            .map(|lay| {
-                clicks
-                    .iter()
-                    .filter_map(|(x, y)| lay.hit_row(*x, *y).map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for canon in targets {
-            self.toggle_event_hud_follow(&canon);
+        if let Some(out) = self.last_out.clone() {
+            self.draw(&out);
+        } else {
+            self.draw_recognition();
         }
     }
 
-    fn on_toolbar_clicks(&mut self) {
-        self.on_kind_list_clicks();
-        let Some(bar) = self.toolbar.as_ref() else { return };
-        // 总是取空：地图关闭前一刻接到的点击不能作用到下一张地图上。
-        let clicks = bar.take_clicks();
-        if clicks.is_empty() || !self.map_open || !self.show_overlay {
+    /// 用 `cursor`/`GetCursorPos` 每节拍判断悬停与点击外部、ESC 边沿，不依赖窗口先收到 `WM_MOUSEMOVE`
+    ///（精简状态条是穿透窗口，根本收不到鼠标移动消息），也绝不拦截或修改按键本身。
+    fn tick_mouse_interaction(&mut self) {
+        let cursor_now = cursor();
+        let ldown = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
+        let lbutton_edge = ldown && !self.prev_lbutton_down;
+        self.prev_lbutton_down = ldown;
+
+        let esc_down = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
+        if !self.map_open {
+            self.prev_lbutton_down = ldown;
+            self.prev_esc_down = esc_down;
             return;
         }
-        // 窗口坐标 → 目标输出的像素，工具栏就是按它布局的。
-        let (ox, oy) = (bar.rect.left - self.output.rect.left, bar.rect.top - self.output.rect.top);
-        let actions: Vec<ToolbarAction> = self
+
+        // ESC：只在类型小下拉展开时收起小下拉，不拦截按键——游戏照常收到 ESC（若游戏关地图，卡片随之隐藏）。
+        if esc_down && !self.prev_esc_down && self.menu.category().is_some() {
+            self.menu.close_dropdown();
+            self.last_union_rect = None;
+            self.dirty = true;
+            self.redraw_open_overlays();
+            self.prev_esc_down = esc_down;
+            return;
+        }
+        self.prev_esc_down = esc_down;
+
+        let (lx, ly) = cursor_now
+            .map(|(x, y)| (x - self.output.rect.left, y - self.output.rect.top))
+            .unwrap_or((-10_000, -10_000));
+        // 只有悬停在四个「类型入口胶囊」上才触发类型小下拉；移到其它工具条按钮上不会弹出小下拉。
+        let in_entry = self
             .toolbar_layout
             .as_ref()
-            .map(|l| clicks.iter().filter_map(|(x, y)| l.hit(x + ox, y + oy)).collect())
+            .filter(|_| self.menu.toolbar_visible)
+            .and_then(|t| t.entry_at(lx, ly));
+
+        // 合并区域：当前打开的类型入口胶囊 + 小下拉面板 + 二者之间的小缝隙桥接矩形（斜向移动不中断）。
+        let mut in_union = false;
+        let in_dd = self
+            .dropdown_layout
+            .as_ref()
+            .is_some_and(|d| d.rect.contains_point(lx as f64, ly as f64));
+        in_union |= in_dd;
+        if let (Some(cat), Some(t)) = (self.menu.category(), self.toolbar_layout.as_ref()) {
+            if let Some(er) = t.entry_rect(cat) {
+                if er.contains_point(lx as f64, ly as f64) {
+                    in_union = true;
+                }
+                if let Some(d) = &self.dropdown_layout {
+                    let bridge = Rect::new(er.x0.min(d.rect.x0), er.y1, er.x1.max(d.rect.x0), d.rect.y0);
+                    if !bridge.is_empty() && bridge.contains_point(lx as f64, ly as f64) {
+                        in_union = true;
+                    }
+                }
+            }
+        }
+
+        let outside_click = lbutton_edge && self.menu.category().is_some() && !in_union;
+        let before = self.menu.category();
+        let now_ms = self.mono() * 1000.0;
+        self.menu.hover.tick(now_ms, in_entry, in_union, outside_click);
+        if before != self.menu.category() {
+            self.dirty = true;
+            self.redraw_open_overlays();
+        }
+        self.last_union_rect = None;
+        // 右下角活动卡片：光标移入卡片矩形立即 HTCLIENT 可点，移出立即 HTTRANSPARENT 穿透。
+        self.sync_activity_hover();
+    }
+
+    /// 处理窄工具条、类型小下拉、右下角活动卡片三个窗口里的鼠标点击事件。
+    fn on_toolbar_input(&mut self) {
+        let bar_clicks: Vec<(i32, i32)> = self
+            .toolbar
+            .as_ref()
+            .map(|b| {
+                let (ox, oy) = (b.rect.left - self.output.rect.left, b.rect.top - self.output.rect.top);
+                b.take_clicks().into_iter().map(|(x, y)| (x + ox, y + oy)).collect()
+            })
             .unwrap_or_default();
-        for action in actions {
-            self.on_toolbar_action(action);
+        if self.map_open {
+            for (x, y) in bar_clicks {
+                if let Some(action) = self.toolbar_layout.as_ref().and_then(|l| l.hit(x, y)) {
+                    self.on_toolbar_action(action);
+                }
+            }
+        }
+
+        let dd_clicks: Vec<(i32, i32)> = self
+            .kind_list
+            .as_ref()
+            .map(|b| {
+                let (ox, oy) = (b.rect.left - self.output.rect.left, b.rect.top - self.output.rect.top);
+                b.take_clicks().into_iter().map(|(x, y)| (x + ox, y + oy)).collect()
+            })
+            .unwrap_or_default();
+        if self.map_open {
+            for (x, y) in dd_clicks {
+                if let Some(hit) = self.dropdown_layout.as_ref().and_then(|l| l.hit(x, y)) {
+                    self.on_dropdown_hit(hit);
+                }
+            }
+        }
+
+        let ac_clicks: Vec<(i32, i32)> = self
+            .activity_win
+            .as_ref()
+            .map(|b| {
+                let (ox, oy) = (b.rect.left - self.output.rect.left, b.rect.top - self.output.rect.top);
+                b.take_clicks().into_iter().map(|(x, y)| (x + ox, y + oy)).collect()
+            })
+            .unwrap_or_default();
+        if self.map_open {
+            for (x, y) in ac_clicks {
+                if let Some(hit) = self.activity_layout.as_ref().and_then(|l| l.hit(x, y)) {
+                    self.on_dropdown_hit(hit);
+                }
+            }
         }
     }
 
-    /// 一个工具栏控件：种类开关是手动调整，会随配置保存。
     fn on_toolbar_action(&mut self, action: ToolbarAction) {
-        let kinds = &self.pack.kinds;
-        let mut switched = false;
         match action {
             ToolbarAction::Category(c) => {
-                // 分类在工具条下方展开它的种类选择器；再点同一个胶囊按钮就收起。
-                self.kind_list_category = if self.kind_list_category == Some(c) { None } else { Some(c) };
-                info!(
-                    "工具栏：{} 种类列表{}",
-                    c.zh(),
-                    if self.kind_list_category.is_some() { "开" } else { "关" }
-                );
+                // 点击类型入口胶囊：只切换该类型小下拉，绝不动任何 `enabled` 开关。
+                self.menu.hover.toggle(c);
+                info!("类型入口：{} 小下拉{}", c.zh(), if self.menu.category() == Some(c) { "展开" } else { "收起" });
             }
-            ToolbarAction::All => {
-                self.session_kinds.set_all(kinds);
-                self.kind_list_category = None;
-                switched = true;
-                info!("工具栏：全部种类开");
+            ToolbarAction::PresetDefault | ToolbarAction::SelectAll | ToolbarAction::SelectNone => {
+                let cur_ui = self.ui_enabled();
+                let ke = self.current_kind_events();
+                apply_kind_action(action, &self.pack.kinds, ke.as_ref(), &cur_ui, &mut self.session_kinds, &mut self.config, &mut self.preset, &mut self.manual_event_off);
+                self.remember_kinds();
+                info!("工具栏：{}", match action {
+                    ToolbarAction::PresetDefault => "恢复默认预设",
+                    ToolbarAction::SelectAll => "全选",
+                    ToolbarAction::SelectNone => "全关",
+                    _ => unreachable!(),
+                });
             }
-            ToolbarAction::Default => {
-                self.session_kinds.clear();
-                self.kind_list_category = None;
-                switched = true;
-                info!("工具栏：恢复预设");
+            ToolbarAction::QuickKind(cat, sub) => {
+                let cur_ui = self.ui_enabled();
+                let ke = self.current_kind_events();
+                apply_kind_action(action, &self.pack.kinds, ke.as_ref(), &cur_ui, &mut self.session_kinds, &mut self.config, &mut self.preset, &mut self.manual_event_off);
+                self.remember_kinds();
+                let after = self.config.kinds_with(&self.pack.kinds, self.session_kinds.switches()).0;
+                if let Some(id) = self.pack.kinds.id_of(cat, sub) {
+                    let zh = self.pack.kinds.get(id).map(|k| k.zh.as_str()).unwrap_or(sub);
+                    let on = after.get(usize::from(id)).copied().unwrap_or(false);
+                    info!("工具栏快捷：{} {}", zh, if on { "开" } else { "关" });
+                }
             }
-            // 显示设置：每点一次换一档，随配置保存，跨地图与重启保留。
-            ToolbarAction::IconScale => {
-                self.config.icon_scale = self.config.next_icon_scale();
-                self.save_config();
-                info!("工具栏：图标大小 {}", render::scale_text(self.config.icon_scale));
-            }
-            ToolbarAction::BadgeAlpha => {
-                self.config.badge_alpha = self.config.next_badge_alpha();
-                self.save_config();
-                info!("工具栏：徽标不透明度 {}", render::percent(self.config.badge_alpha));
-            }
-        }
-        if switched {
-            self.remember_kinds();
         }
         self.dirty = true;
+        self.redraw_open_overlays();
     }
 
-    /// 手动调整了种类开关：记进配置并写盘，所以它跨地图与重启保留。
+    fn on_dropdown_hit(&mut self, hit: render::DropdownHit) {
+        match hit {
+            render::DropdownHit::Kind(id) => self.toggle_kind(id),
+            render::DropdownHit::AllOn | render::DropdownHit::AllOff => {
+                let on = hit == render::DropdownHit::AllOn;
+                self.switch_category(on);
+            }
+            render::DropdownHit::Follow(key) => self.toggle_event_follow(&key),
+        }
+        self.dirty = true;
+        self.redraw_open_overlays();
+    }
+
+    /// 把展开的整个分类开或关（写入 `session_kinds` 并持久化到 `config.session_kinds`）。
+    fn switch_category(&mut self, on: bool) {
+        let Some(category) = self.menu.category() else { return };
+        self.session_kinds.set_category(&self.pack.kinds, category.key(), on);
+        // 若该分类里有活动专属 kind，玩家手动「全关」后同样尊重手动关闭（放进 `manual_event_off`）。
+        let ke = self.current_kind_events();
+        for (i, kind) in (0..self.pack.kinds.len()).filter_map(|i| self.pack.kinds.get(i as u16).map(|k| (i, k))) {
+            if kind.category == category.key() {
+                if !on {
+                    self.manual_event_off.insert(i as u16);
+                } else if ke.as_ref().is_some_and(|k| k[i].exclusive()) {
+                    self.manual_event_off.remove(&(i as u16));
+                }
+            }
+        }
+        info!("子列表：{} 全部{}", category.zh(), if on { "开" } else { "关" });
+        self.remember_kinds();
+    }
+
+    /// 切换单个 kind 开关（写 `session_kinds` 并持久化）。对活动专属种类同时同步 `manual_event_off`，
+    /// 让自动叠加尊重玩家的显式关闭。
+    fn toggle_kind(&mut self, id: u16) {
+        // 用包含活动自动叠加后的「当前显示开关」判断玩家看到的状态：自动开着的雪堆点一下应当是关掉。
+        let ui_on = self.ui_enabled().get(usize::from(id)).copied().unwrap_or(false);
+        let kinds = &self.pack.kinds;
+        let Some(kind) = kinds.get(id) else { return };
+        let new_on = !ui_on;
+        self.session_kinds.set_kind(kinds, id, new_on);
+        let ke = self.current_kind_events();
+        if ke.as_ref().is_some_and(|k| k[usize::from(id)].exclusive()) {
+            if new_on {
+                self.manual_event_off.remove(&id);
+            } else {
+                self.manual_event_off.insert(id);
+            }
+        }
+        info!("子列表：{} {}", kind.zh, if new_on { "开" } else { "关" });
+        self.remember_kinds();
+    }
+
+    /// 界面与地图共享的「当前实际开启」种类数组：
+    /// `(配置 + 会话手动开关 ∪ 会话活动自动叠加专属种类) - 玩家手动关掉的专属种类`。
+    /// 窄工具条按钮亮暗与地图实际绘制严格一致，点击切换时读的就是这个数组。
+    fn ui_enabled(&mut self) -> Vec<bool> {
+        let (mut enabled, _) = self.config.kinds_with(&self.pack.kinds, self.session_kinds.switches());
+        let auto = self.current_auto_kinds();
+        for (i, a) in auto.iter().enumerate() {
+            if *a {
+                if let Some(slot) = enabled.get_mut(i) {
+                    *slot = true;
+                }
+            }
+        }
+        for &id in &self.manual_event_off {
+            if let Some(slot) = enabled.get_mut(usize::from(id)) {
+                *slot = false;
+            }
+        }
+        enabled
+    }
+
+    pub fn toggle_event_follow(&mut self, canonical: &str) {
+        let on = event_hud::toggle_followed(&mut self.config.event_hud.followed, canonical);
+        self.save_config();
+        self.sync_hud_menu();
+        info!("关注事件 {}：{}", event_hud::event_label(canonical, ""), if on { "开" } else { "关" });
+        if self.map_open {
+            self.dirty = true;
+            self.redraw_open_overlays();
+        }
+    }
+
     fn remember_kinds(&mut self) {
         self.config.remember_session_kinds(&self.session_kinds);
         self.save_config();
     }
 
-    /// 上一个节拍以来种类选择器窗口接到的点击：切换它们落在的种类。
-    fn on_kind_list_clicks(&mut self) {
-        let Some(list) = self.kind_list.as_ref() else { return };
-        let clicks = list.take_clicks();
-        if clicks.is_empty() || !self.map_open || !self.show_overlay {
-            return;
+    /// 把点位叠加开关、工具条显隐、右下角活动排期卡片显隐与关注列表同步给托盘菜单。
+    pub fn sync_hud_menu(&self) {
+        self.shell.set_hud_menu_state(HudMenuState {
+            show_overlay: self.show_overlay,
+            toolbar_visible: self.menu.toolbar_visible,
+            activity_open: self.menu.activity_card_visible,
+            followed: self.config.event_hud.followed.clone(),
+        });
+    }
+
+    /// 计算当前会话活动自动叠加的种类表（带缓存，判据见 [`arcradar_core::markers::auto_event_kinds`]）。
+    fn current_auto_kinds(&mut self) -> Vec<bool> {
+        let Some(key) = self.engine.key() else { return vec![false; self.pack.kinds.len()] };
+        let Some((map, layer)) = key_parts(key) else { return vec![false; self.pack.kinds.len()] };
+        let stamp = (self.engine.key().map(str::to_string), layer, Vec::<u8>::new(), self.event_auto_master);
+        // 用 active_bits 与排期服务器秒判断缓存是否失效。
+        let (schedule, now_ms) = self.schedule_and_now();
+        let active_bits: Vec<u8> = match self.seen_event.as_ref().filter(|s| s.map == map) {
+            Some(s) => s.bits.clone(),
+            None => schedule.as_ref().map(|s| s.active_bits(map, now_ms)).unwrap_or_default(),
+        };
+        let stamp = (stamp.0, layer, active_bits.clone(), self.event_auto_master);
+        if self.auto_kinds_stamp.as_ref() != Some(&stamp) || self.auto_kinds.len() != self.pack.kinds.len() {
+            let ke = self.kind_events_for(map, layer);
+            let auto = arcradar_core::markers::auto_event_kinds(
+                map,
+                &self.pack.kinds,
+                &ke,
+                schedule.as_deref(),
+                now_ms,
+                &active_bits,
+                self.event_auto_master,
+                &self.manual_event_off,
+            );
+            self.auto_kinds = auto;
+            self.auto_kinds_stamp = Some(stamp);
         }
-        let (ox, oy) = (list.rect.left - self.output.rect.left, list.rect.top - self.output.rect.top);
-        let hits: Vec<render::KindListHit> = self
-            .kind_list_layout
-            .as_ref()
-            .map(|l| clicks.iter().filter_map(|(x, y)| l.hit(x + ox, y + oy)).collect())
-            .unwrap_or_default();
-        for hit in hits {
-            match hit {
-                render::KindListHit::Kind(id) => self.toggle_kind(id),
-                render::KindListHit::AllOn | render::KindListHit::AllOff => self.switch_category(hit == render::KindListHit::AllOn),
-                render::KindListHit::Event(name) => self.only_event(name),
+        self.auto_kinds.clone()
+    }
+
+    fn kind_events_for(&self, map: &str, layer: u32) -> arcradar_core::markers::KindEvents {
+        let set = match self.data.lock() {
+            Ok(d) => d.markers.get(map).cloned(),
+            Err(_) => None,
+        };
+        match set {
+            Some(s) => arcradar_core::markers::kind_events(&s, &self.pack.kinds, layer),
+            None => arcradar_core::markers::KindEvents::default(),
+        }
+    }
+
+    fn current_kind_events(&self) -> Option<arcradar_core::markers::KindEvents> {
+        let key = self.engine.key()?;
+        let (map, layer) = key_parts(key)?;
+        Some(self.kind_events_for(map, layer))
+    }
+
+    /// F8：显示/隐藏右下角原生图例下方的活动排期卡片（默认显示）。
+    pub fn toggle_activity_card_window(&mut self) {
+        let on = self.menu.toggle_activity_card();
+        info!("右下角活动排期卡片 {}", if on { "显示" } else { "隐藏" });
+        self.dirty = true;
+        self.redraw_open_overlays();
+        self.sync_hud_menu();
+    }
+
+    /// 把窄工具条、类型小下拉、右下角活动排期卡片分别画到三个窗口，并把全部可见矩形加进引擎自我遮挡掩膜 `self.own.filled`。
+    fn draw_chrome(
+        &mut self,
+        lay: &Layout,
+        map: &str,
+        layer: u32,
+        _layer_name: &str,
+        enabled: &[bool],
+        set: Option<&MarkerSet>,
+        active_bits: &[u8],
+        schedule: Option<&Schedule>,
+        now_ms: i64,
+        recognition: Option<render::Recognition>,
+    ) {
+        let legend_left = self.last_panels.and_then(|p| p.legend.map(|l| l.left));
+        let right_limit = render::safe_right_limit(lay, legend_left);
+        let map_zh = if map.is_empty() { "蓝门".to_string() } else { self.map_zh_owned(map) };
+        let _ = enabled;
+
+        let ui_enabled = self.ui_enabled();
+        let shown = &ui_enabled;
+        let category_open = self.menu.category();
+        let built = render::toolbar(&render::ToolbarInput {
+            lay,
+            map_zh: &map_zh,
+            recognition,
+            kinds: &self.pack.kinds,
+            enabled: shown,
+            categories: render::category_counts(&self.pack.kinds, shown),
+            preset: &self.preset,
+            category_open,
+            right_limit,
+        });
+
+        // 类型小下拉紧贴对应「类型入口胶囊」正下方。
+        let dropdown = self.build_dropdown(lay, map, layer, shown, set, active_bits, &built);
+
+        // 右下角活动排期卡片：只在地图打开、已识别锁定地图（引擎已锁定且已测得真实面板/图例几何）且 F8 开启时显示。
+        let locked_map = !map.is_empty() && self.engine.key().is_some() && self.last_panels.is_some();
+        let activity_card = if self.menu.activity_card_visible && locked_map {
+            let seen: Option<(&str, &str, &[u8])> = self
+                .seen_event
+                .as_ref()
+                .and_then(|s| if s.map == map { Some((s.map.as_str(), s.cn_name.as_str(), s.bits.as_slice())) } else { None });
+            let data = event_hud::activity_card_data(Some(map), seen, schedule, now_ms, &self.config.event_hud.followed);
+            let window = self.last_panels.map(|p| p.window).unwrap_or(lay.map_view());
+            Some(render::activity_card(&render::ActivityCardInput {
+                lay,
+                map_zh: &map_zh,
+                data: &data,
+                legend: self.last_panels.and_then(|p| p.legend),
+                window,
+            }))
+        } else {
+            None
+        };
+
+        // 1. 顶部窄工具条窗口（F10 显隐；显示期间按钮区可点击，隐藏时整窗穿透移出屏幕）。
+        if let Some(bar) = self.toolbar.as_mut() {
+            if self.menu.toolbar_visible {
+                bar.set_target_rect(self.output.rect.left, self.output.rect.top, built.rect);
+                bar.set_click_through(false);
+                bar.set_hot_rects(&built.hot_rects_local());
+                bar.show();
+                if let Err(e) = bar.render(&built.scene) {
+                    warn!("工具栏绘制失败：{e}");
+                }
+                self.own.filled.push(built.rect);
+            } else {
+                bar.set_click_through(true);
+                bar.hide();
             }
         }
-    }
+        self.toolbar_layout = self.menu.toolbar_visible.then_some(built);
 
-    /// 事件一览里点了一个事件：只打开该事件带来的那些种类，其余种类全部关掉。
-    ///
-    /// 用户的问题是「这个事件在这张图上带来了什么」，所以剩下的只有它带来的东西；想看全貌
-    /// 点工具栏的「全部」。手动调整，随配置保存。
-    fn only_event(&mut self, name: &'static str) {
-        let kinds = &self.pack.kinds;
-        let Some(own) = self.kind_counts.as_ref() else { return };
-        let mut opened = 0usize;
-        for id in 0..kinds.len() {
-            let Some(kind) = kinds.get(id as u16) else { continue };
-            if !KindTable::in_scope(&kind.category) {
-                continue;
+        // 2. 类型小下拉窗口（悬停展开）。
+        match dropdown {
+            Some(d) => {
+                if self.kind_list.is_none() {
+                    match Overlay::create_toolbar(self.capture.device(), self.output.rect, d.rect) {
+                        Ok(w) => self.kind_list = Some(w),
+                        Err(e) => {
+                            warn!("类型小下拉窗口创建失败：{e}");
+                            self.menu.hover.close();
+                            return;
+                        }
+                    }
+                }
+                if let Some(w) = self.kind_list.as_mut() {
+                    w.set_target_rect(self.output.rect.left, self.output.rect.top, d.rect);
+                    w.set_click_through(false);
+                    w.set_hot_rects(&d.hot_rects_local());
+                    w.show();
+                    if let Err(e) = w.render(&d.scene) {
+                        warn!("类型小下拉绘制失败：{e}");
+                    }
+                    w.retop();
+                    self.own.filled.push(d.rect);
+                }
+                self.dropdown_layout = Some(d);
             }
-            let involved = own
-                .events
-                .iter()
-                .nth(id)
-                .is_some_and(|k| k.events().iter().any(|e| e.event == name));
-            self.session_kinds.set_kind(kinds, id as u16, involved);
-            if involved {
-                opened += 1;
+            None => {
+                if let Some(w) = self.kind_list.as_mut() {
+                    w.set_click_through(true);
+                    w.hide();
+                }
+                self.dropdown_layout = None;
             }
         }
-        info!("工具栏：只开事件 {name} 带来的种类（{opened} 种）");
-        self.remember_kinds();
-        self.dirty = true;
+
+        // 3. 右下角活动排期卡片窗口：鼠标在卡片矩形内时 HTCLIENT 可点，移出立即 HTTRANSPARENT 穿透。
+        match activity_card {
+            Some(ac) => {
+                if self.activity_win.is_none() {
+                    match Overlay::create_toolbar(self.capture.device(), self.output.rect, ac.rect) {
+                        Ok(w) => self.activity_win = Some(w),
+                        Err(e) => {
+                            warn!("右下角活动卡片窗口创建失败：{e}");
+                            self.menu.activity_card_visible = false;
+                            return;
+                        }
+                    }
+                }
+                if let Some(w) = self.activity_win.as_mut() {
+                    w.set_target_rect(self.output.rect.left, self.output.rect.top, ac.rect);
+                    w.set_hot_rects(&ac.hot_rects_local());
+                    w.show();
+                    if let Err(e) = w.render(&ac.scene) {
+                        warn!("活动排期卡片绘制失败：{e}");
+                    }
+                    w.retop();
+                    self.own.filled.push(ac.rect);
+                    self.activity_layout = Some(ac);
+                    self.sync_activity_hover();
+                }
+            }
+            None => {
+                if let Some(w) = self.activity_win.as_mut() {
+                    w.set_click_through(true);
+                    w.hide();
+                }
+                self.activity_layout = None;
+            }
+        }
+        self.last_union_rect = None;
+        self.sync_hud_menu();
     }
 
-    /// 把展开的整个分类开或关；手动调整，随配置保存。
-    fn switch_category(&mut self, on: bool) {
-        let Some(category) = self.kind_list_category else { return };
-        let kinds = &self.pack.kinds;
-        self.session_kinds.set_category(kinds, category.key(), on);
-        info!("工具栏：{} 全部{}", category.zh(), if on { "开" } else { "关" });
-        self.remember_kinds();
-        self.dirty = true;
+    /// 右下角活动卡片悬停同步：光标在卡片矩形内 → 非穿透 `HTCLIENT` 接收点击；
+    /// 移出卡片矩形（或卡片未显示）→ 立即恢复 `HTTRANSPARENT` 穿透，不影响地图拖拽。
+    fn sync_activity_hover(&mut self) {
+        let in_ac = match (self.activity_layout.as_ref(), cursor()) {
+            (Some(ac), Some((cx, cy))) => {
+                let lx = cx - self.output.rect.left;
+                let ly = cy - self.output.rect.top;
+                ac.rect.contains_point(lx as f64, ly as f64)
+            }
+            _ => false,
+        };
+        if let Some(w) = self.activity_win.as_mut() {
+            if let Some(ac) = self.activity_layout.as_ref() {
+                w.set_hot_rects(&ac.hot_rects_local());
+            }
+            w.set_pass_through(!in_ac);
+        }
     }
 
-    /// 把选择器里的一个种类开或关；手动调整，随配置保存。
-    fn toggle_kind(&mut self, id: u16) {
-        let kinds = &self.pack.kinds;
-        let Some(kind) = kinds.get(id) else { return };
-        let (enabled, _) = self.config.kinds_with(kinds, self.session_kinds.switches());
-        let on = enabled.get(id as usize).copied().unwrap_or(false);
-        self.session_kinds.set_kind(kinds, id, !on);
-        info!("工具栏：{} {}", kind.zh, if on { "关" } else { "开" });
-        self.remember_kinds();
-        self.dirty = true;
+    #[allow(clippy::too_many_arguments)]
+    fn build_dropdown(
+        &self,
+        lay: &Layout,
+        map: &str,
+        layer: u32,
+        enabled: &[bool],
+        set: Option<&MarkerSet>,
+        active_bits: &[u8],
+        bar: &render::Toolbar,
+    ) -> Option<render::Dropdown> {
+        let cat = self.menu.category()?;
+        let entry_rect = bar.entry_rect(cat);
+        let (anchor_y1, list_left) = entry_rect
+            .map(|r| (r.y1, r.x0))
+            .unwrap_or((bar.bar_rect.y1, bar.bar_rect.x0));
+        let right_limit = render::safe_right_limit(lay, self.last_panels.and_then(|p| p.legend.map(|l| l.left)));
+        let bottom_limit = render::activity_card_bottom_limit(lay).min(lay.y(630.0).round() as i32);
+        let owned_counts;
+        let owned_ke;
+        let (counts, ke_ref) = match &self.kind_counts {
+            Some(c) if c.map == map && c.layer == layer && c.bits == active_bits => (Some(c.counts.as_slice()), Some(&c.events)),
+            _ => {
+                if let Some(s) = set {
+                    owned_counts = render::kind_row_counts(s, &self.pack.kinds, layer, active_bits);
+                    owned_ke = arcradar_core::markers::kind_events(s, &self.pack.kinds, layer);
+                    (Some(owned_counts.as_slice()), Some(&owned_ke))
+                } else {
+                    (None, None)
+                }
+            }
+        };
+        Some(render::kind_list(&render::KindListInput {
+            lay,
+            category: cat,
+            kinds: &self.pack.kinds,
+            enabled,
+            counts,
+            events: ke_ref,
+            left_x: list_left,
+            anchor_y1,
+            right_limit,
+            bottom_limit,
+        }))
     }
 
-    /// 把点位从屏幕上撤下：引擎没有可用来放置它们的变换。
-    ///
-    /// 空场景以清屏的方式呈现。窗口留在原处，所以下次锁定时绘制不必移动它。
-    fn clear_overlay(&mut self) {
-        // 工具栏带着它上次的内容留在原处，所以它的矩形仍留在叠加层画在屏幕上的
-        // 内容列表里。
-        let bar = self.toolbar_layout.as_ref().map(|t| t.rect);
+    fn draw_toolbar(&mut self, lay: &Layout, enabled: &[bool], recognition: Option<render::Recognition>) {
+        let key = self.engine.key().unwrap_or_default().to_string();
+        let (map, layer) = key_parts(&key).map(|(m, l)| (m.to_string(), l)).unwrap_or_default();
+        let layer_name = self.layer_name_of(&map, layer);
+        let (schedule, now_ms) = self.schedule_and_now();
+        let (set, active_bits) = match self.data.lock() {
+            Ok(d) => {
+                let s = d.markers.get(&map).cloned();
+                let bits: Vec<u8> = match self.seen_event.as_ref().filter(|s| s.map == map) {
+                    Some(se) => se.bits.clone(),
+                    None => schedule.as_ref().map(|sc| sc.active_bits(&map, now_ms)).unwrap_or_default(),
+                };
+                (s, bits)
+            }
+            Err(_) => (None, Vec::new()),
+        };
+        self.draw_chrome(lay, &map, layer, &layer_name, enabled, set.as_deref(), &active_bits, schedule.as_deref(), now_ms, recognition);
+    }
+
+    /// 投影点位并绘制场景（F9 只关点位层；主状态条只要地图开着就显示）。
+    fn draw(&mut self, out: &Frame) {
+        self.last_draw = Instant::now();
+        self.last_panels = out.panels;
+        let lay = self.ui_layout();
+        // 更新每类点数缓存（子列表展开时使用）。
+        let key = self.engine.key().unwrap_or_default().to_string();
+        let (map, layer) = key_parts(&key).map(|(m, l)| (m.to_string(), l)).unwrap_or_default();
+        let (set, schedule) = match self.data.lock() {
+            Ok(d) => (d.markers.get(&map).cloned(), d.schedule.clone()),
+            Err(_) => (None, None),
+        };
+        let now_ms = Self::current_schedule_now_ms(schedule.as_deref());
+        let seen_cn: Option<String> = self.seen_event.as_ref().filter(|s| s.map == map).map(|s| s.cn_name.clone());
+        let active_bits: Vec<u8> = match self.seen_event.as_ref().filter(|s| s.map == map) {
+            Some(s) => s.bits.clone(),
+            None => schedule.as_ref().map(|s| s.active_bits(&map, now_ms)).unwrap_or_default(),
+        };
+        let unknown: Vec<String> = schedule.as_ref().map(|s| s.unknown_names(&map, now_ms)).unwrap_or_default();
+        if unknown != self.logged_unknown_names {
+            if !unknown.is_empty() {
+                info!("{map}：事件 {} 在离线点位数据里没有对应，只显示常驻点位", unknown.join("、"));
+            }
+            self.logged_unknown_names = unknown;
+        }
+
+        if set.is_some() && self.kind_list_category_cached_needs(map.as_str(), layer, &active_bits, set.as_deref()) {
+            self.kind_counts = set.as_deref().map(|s| KindCounts {
+                map: map.clone(),
+                layer,
+                bits: active_bits.clone(),
+                counts: render::kind_row_counts(s, &self.pack.kinds, layer, &active_bits),
+                events: arcradar_core::markers::kind_events(s, &self.pack.kinds, layer),
+            });
+        }
+
         self.own = SelfCapture::default();
-        self.own.filled.extend(bar);
-        if let Some(l) = self.kind_list_layout.as_ref() {
-            self.own.filled.push(l.rect);
+        if self.show_overlay {
+            if let (Some(transform), Some(geo), Some(panels)) = (self.engine.transform(), self.engine.geo(), out.panels) {
+                let mouse = self.last_mouse.and_then(|(x, y)| {
+                    let (mx, my) = (x - self.output.rect.left, y - self.output.rect.top);
+                    (mx >= 0 && my >= 0 && mx < self.output.width() as i32 && my < self.output.height() as i32)
+                        .then_some((mx as f32, my as f32))
+                });
+                let (enabled, explicit) = self.config.kinds_with(&self.pack.kinds, self.session_kinds.switches());
+                // 把会话级 `manual_event_off` 里玩家显式关掉的专属种类也写进 `explicit`（只在本帧内存），确保不显示。
+                let mut explicit_eff = explicit.clone();
+                for &id in &self.manual_event_off {
+                    if let Some(slot) = explicit_eff.get_mut(usize::from(id)) {
+                        *slot = true;
+                    }
+                }
+                let input = SceneInput {
+                    lay: &lay,
+                    panels: &panels,
+                    transform: &transform,
+                    geo: &geo,
+                    map: &map,
+                    layer,
+                    set: set.as_deref(),
+                    kinds: &self.pack.kinds,
+                    enabled: &enabled,
+                    explicit: &explicit_eff,
+                    active_bits: &active_bits,
+                    config: &self.config,
+                    show_markers: true,
+                    mouse: if self.menu.category().is_some() { None } else { mouse },
+                };
+                let result = render::build_with_options(
+                    &input,
+                    self.current_kind_events().as_ref(),
+                    schedule.as_deref(),
+                    now_ms,
+                    self.event_auto_master,
+                    &self.manual_event_off,
+                );
+                if result.unknown_bits != self.logged_unknown {
+                    if !result.unknown_bits.is_empty() {
+                        info!("{map}：点位事件条件里有事件表不认识的位 {:?}，相关点位照常显示", result.unknown_bits);
+                    }
+                    self.logged_unknown = result.unknown_bits;
+                }
+                if result.dropped > 0 && result.dropped != self.logged_dropped {
+                    info!("{map}：点位超过上限 {}，按优先级从低到高丢弃了 {} 格", self.config.max_markers, result.dropped);
+                }
+                self.logged_dropped = result.dropped;
+                let map_zh = self.map_zh_owned(&map);
+                self.last_mode = Some(render::mode_tag_named(&map_zh, &map, seen_cn.as_deref(), schedule.as_deref(), now_ms));
+                if let Some(o) = self.overlay.as_mut() {
+                    o.show();
+                    if let Err(e) = o.render(&result.scene) {
+                        warn!("叠加层绘制失败：{e}");
+                    }
+                    self.own = o.last_scene_rects();
+                }
+                let enabled_ui = self.ui_enabled();
+                let layer_name = self.layer_name_of(&map, layer);
+                self.draw_chrome(&lay, &map, layer, &layer_name, &enabled_ui, set.as_deref(), &active_bits, schedule.as_deref(), now_ms, None);
+                return;
+            }
+        } else if let Some(o) = self.overlay.as_mut() {
+            if !o.is_offscreen() || o.presents > 0 {
+                let _ = o.render(&Scene::default());
+            }
+            o.hide();
+        }
+        // 尚未锁定变换（识别中）或跟踪丢失：画顶部窄工具条与识别状态，不画点位。
+        let enabled = self.ui_enabled();
+        self.draw_toolbar(&lay, &enabled, Some(render::recognition(self.search_since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO), self.swept)));
+    }
+
+    fn kind_list_category_cached_needs(&self, map: &str, layer: u32, bits: &[u8], set: Option<&MarkerSet>) -> bool {
+        if self.menu.category().is_none() {
+            return false;
+        }
+        let _ = set;
+        !self.kind_counts.as_ref().is_some_and(|c| c.map == map && c.layer == layer && c.bits == bits)
+    }
+
+    fn begin_search(&mut self) {
+        self.search_since = Some(Instant::now());
+        self.swept = false;
+        self.recognition_failed = false;
+    }
+
+    fn end_search(&mut self) {
+        self.search_since = None;
+        self.swept = false;
+        self.recognition_failed = false;
+    }
+
+    fn draw_recognition(&mut self) {
+        let lay = self.ui_layout();
+        let elapsed = self.search_since.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
+        let state = render::recognition(elapsed, self.swept);
+        if state == render::Recognition::Failed && !self.recognition_failed {
+            self.recognition_failed = true;
+            warn!("识别失败：已找 {elapsed:.1?} 仍无可用参考图");
         }
         if let Some(o) = self.overlay.as_mut() {
-            if let Err(e) = o.render(&Scene::default()) {
-                warn!("叠加层清屏失败：{e}");
-            }
+            let _ = o.render(&Scene::default());
+            o.hide();
         }
+        self.own.filled.clear();
+        self.own.sprites.clear();
+        let enabled = self.ui_enabled();
+        let key = self.engine.key().unwrap_or_default().to_string();
+        let (map, layer) = key_parts(&key).map(|(m, l)| (m.to_string(), l)).unwrap_or_default();
+        let layer_name = self.layer_name_of(&map, layer);
+        let (schedule, now_ms) = self.schedule_and_now();
+        self.draw_chrome(&lay, &map, layer, &layer_name, &enabled, None, &[], schedule.as_deref(), now_ms, Some(state));
+    }
+
+    /// 地图关闭或退出时：隐藏所有卡片与点位叠加层、清空 `own` 自我遮挡掩膜并恢复鼠标穿透。
+    fn hide_overlays(&mut self) {
+        if let Some(o) = self.overlay.as_mut() {
+            o.hide();
+        }
+        if let Some(t) = self.toolbar.as_mut() {
+            t.set_click_through(true);
+            t.hide();
+        }
+        if let Some(t) = self.kind_list.as_mut() {
+            t.set_click_through(true);
+            t.hide();
+        }
+        if let Some(t) = self.activity_win.as_mut() {
+            t.set_click_through(true);
+            t.hide();
+        }
+        self.own = SelfCapture::default();
+        self.toolbar_layout = None;
+        self.dropdown_layout = None;
+        self.activity_layout = None;
+        self.last_union_rect = None;
+        self.menu = render::MenuState::default();
+        self.show_toolbar = true;
+        self.sync_hud_menu();
     }
 
     fn map_closed(&mut self) {
@@ -2304,7 +2498,6 @@ impl App {
         self.map_closed_quietly();
     }
 
-    /// 地图不再打开：忘掉它的状态。`map_closed` 会把这件事写进日志。
     fn map_closed_quietly(&mut self) {
         self.map_open = false;
         self.opened_at = None;
@@ -2316,17 +2509,14 @@ impl App {
         self.last_panels = None;
         self.force_read = true;
         self.hide_overlays();
-        // 工具栏上的手动开关随配置保留，不随地图关闭而丢弃。
-        self.toolbar_layout = None;
-        // 关于这张地图记过的东西，下一张地图会重新记一遍。
         self.logged_unknown.clear();
         self.logged_unknown_names.clear();
         self.logged_dropped = 0;
         self.last_mode = None;
         self.seen_event = None;
+        self.manual_event_off.clear();
+        self.auto_kinds_stamp = None;
         self.save_last_key();
-        // 地图关闭后悬浮窗立刻退回排期轮换（未开地图也能显示）。
-        self.draw_event_hud(false);
     }
 
     /// 记住打开的是哪张参考图，这样下次运行时在后台加载它。
@@ -2443,11 +2633,8 @@ impl App {
             changed.push("图标大小与不透明度");
         }
         if old.event_hud != self.config.event_hud {
-            changed.push("事件悬浮窗设置");
-            if let Some(w) = self.event_hud.as_mut() {
-                w.set_hud_opacity(self.config.event_hud.opacity);
-            }
-            self.draw_event_hud(false);
+            changed.push("关注提醒设置");
+            self.sync_hud_menu();
         }
         if changed.is_empty() {
             self.sync_hud_menu();
@@ -2514,11 +2701,11 @@ impl App {
                 self.overlay = overlay;
                 self.toolbar = toolbar;
                 self.toolbar_layout = None;
-                self.event_hud = None;
-                    self.capture = c;
-                if self.hud_state.visible {
-                    self.draw_event_hud(false);
-                }
+                self.kind_list = None;
+                self.activity_win = None;
+                self.activity_layout = None;
+                self.dropdown_layout = None;
+                self.capture = c;
                 if let Ok(mut d) = self.data.lock() {
                     for p in problems {
                         if !d.problems.contains(&p) {
@@ -2607,42 +2794,40 @@ impl App {
 
     fn on_event(&mut self, ev: ShellEvent) {
         match ev {
-            ShellEvent::Hotkey(HotkeyAction::ToggleEventHud) | ShellEvent::Command(Command::ToggleEventHud) => {
-                self.toggle_event_hud_visible();
-            }
-            ShellEvent::Hotkey(HotkeyAction::ToggleEventHudLock) | ShellEvent::Command(Command::ToggleEventHudUnlock) => {
-                self.toggle_event_hud_unlock();
-            }
-            ShellEvent::Command(Command::SetEventHudOpacity(pct)) => {
-                self.set_event_hud_opacity_pct(pct);
+            ShellEvent::Hotkey(HotkeyAction::ToggleEventHud) | ShellEvent::Command(Command::ToggleActivityCard) => {
+                self.toggle_activity_card_window();
             }
             ShellEvent::Command(Command::ToggleFollowedEvent(idx)) => {
                 if let Some((canon, _)) = FOLLOW_CATALOG.get(idx) {
-                    self.toggle_event_hud_follow(canon);
+                    self.toggle_event_follow(canon);
                 }
             }
-            ShellEvent::Hotkey(HotkeyAction::ToggleOverlay) => {
+            ShellEvent::Hotkey(HotkeyAction::ToggleOverlay) | ShellEvent::Command(Command::ToggleOverlay) => {
                 self.show_overlay = !self.show_overlay;
-                info!("叠加层 {}", if self.show_overlay { "显示" } else { "隐藏" });
+                info!("点位叠加层 {}", if self.show_overlay { "显示" } else { "隐藏" });
                 self.dirty = true;
+                self.redraw_open_overlays();
             }
-            ShellEvent::Hotkey(HotkeyAction::TogglePanel) => {
-                self.show_toolbar = !self.show_toolbar;
-                if self.show_toolbar {
-                    self.dirty = true;
-                } else if let Some(t) = self.toolbar.as_mut() {
-                    t.hide();
-                }
+            ShellEvent::Hotkey(HotkeyAction::TogglePanel) | ShellEvent::Command(Command::TogglePanel) => {
+                let visible = self.menu.toggle_toolbar();
+                self.show_toolbar = visible;
+                info!("顶部工具栏：{}", if visible { "显示" } else { "隐藏（鼠标完全穿透）" });
+                self.last_union_rect = None;
+                self.dirty = true;
+                self.redraw_open_overlays();
+                self.sync_hud_menu();
             }
             ShellEvent::Hotkey(HotkeyAction::CyclePreset) => {
+                self.event_auto_master = true;
+                self.manual_event_off.clear();
                 let name = self.config.cycle_preset();
                 self.preset = self.config.current_preset().unwrap_or_else(|| render::PRESET_CUSTOM.to_string());
-                // 新预设会取代手动切换的内容，否则它会盖在用户刚选的预设之上；这次清空同样随配置保存。
                 self.session_kinds.clear();
                 self.remember_kinds();
                 info!("预设 {name}");
                 self.shell.notify(&format!("预设：{name}"));
                 self.dirty = true;
+                self.redraw_open_overlays();
             }
             ShellEvent::Command(Command::ShowInfo) => {
                 let text = self.info_text();
@@ -2739,30 +2924,25 @@ impl App {
             }
         }
         s.push_str(&format!(
-            "\n叠加层：{}    工具栏：{}    事件悬浮窗：{}\n",
+            "\n点位叠加：{}    顶部工具栏：{}    右下角活动排期卡片：{}\n",
             if self.show_overlay { "开" } else { "关" },
-            if self.show_toolbar { "开" } else { "关" },
-            if self.hud_state.visible { "开" } else { "关" }
+            if self.menu.toolbar_visible { "显示" } else { "隐藏" },
+            if self.menu.activity_card_visible { "显示" } else { "隐藏" }
         ));
-        // 显示设置在地图上方工具栏的「大小」「不透明」两个控件上调；这里列出当前值。
         s.push_str(&format!(
             "图标大小：{}    徽标不透明度：{}\n",
             render::scale_text(self.config.icon_scale),
             render::percent(self.config.badge_alpha)
         ));
         s.push_str(&format!(
-            "热键：点位 {}，工具栏 {}，事件悬浮窗 {}（解锁 {}），预设 {}\n",
+            "热键：点位 {}，工具栏 {}，活动排期卡片 {}，预设 {}\n",
             self.config.hotkeys.toggle_overlay,
             self.config.hotkeys.toggle_panel,
             self.config.hotkeys.toggle_event_hud,
-            self.config.hotkeys.toggle_event_hud_lock,
             self.config.hotkeys.cycle_preset
         ));
         s.push_str(&format!(
-            "事件悬浮窗：{} · {} · 不透明度 {:.0}% · 提醒提前 {} 分钟 · 关注 {} 项\n",
-            if self.hud_state.visible { "显示" } else { "隐藏" },
-            if self.hud_state.unlocked { "解锁移动位置" } else { "锁定（点击穿透）" },
-            self.config.event_hud.opacity * 100.0,
+            "活动提醒：提前 {} 分钟 · 关注 {} 项（右下角活动卡片点行关注）\n",
             self.config.event_hud.remind_minutes,
             self.config.event_hud.followed.len()
         ));
@@ -2939,9 +3119,6 @@ impl App {
         info!("退出：处理 {} 帧", self.frames);
         self.save_last_key();
         self.hide_overlays();
-        if let Some(w) = self.event_hud.as_mut() {
-            w.set_hud_hidden(true);
-        }
     }
 
     fn print_stats(&self, ran: Duration) {
@@ -3399,6 +3576,162 @@ mod info_tests {
                 "    （其后还有 2 场）".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn kind_actions_default_all_none_and_five_quick_kinds_persist_correctly() {
+        let kinds = KindTable::builtin();
+        let mut cfg = Config::default();
+        let mut session = SessionKinds::default();
+        let mut preset = "默认".to_string();
+        let mut manual_off = HashSet::new();
+        let ui0 = cfg.kinds_with(&kinds, session.switches()).0;
+        assert_eq!(ui0.iter().filter(|v| **v).count(), 14);
+        assert!(!ui0[usize::from(kinds.id_of("locations", "extraction").unwrap())]);
+        assert!(!ui0[usize::from(kinds.id_of("locations", "hatch").unwrap())]);
+
+        // 全选：所有范围内 kind 全为 true，并落盘到 config.session_kinds。
+        assert!(apply_kind_action(ToolbarAction::SelectAll, &kinds, None, &ui0, &mut session, &mut cfg, &mut preset, &mut manual_off));
+        let (all_on, _) = cfg.kinds_with(&kinds, session.switches());
+        assert!(render::all_kinds_selected(&all_on, &kinds));
+        assert!(!cfg.session_kinds.is_empty(), "全选结果持久化到 config.session_kinds");
+        // 序列化 round-trip 验证落盘 JSON 恢复后仍全开。
+        let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        let back_session = SessionKinds::from_switches(back.session_kinds.clone());
+        assert_eq!(back.kinds_with(&kinds, back_session.switches()).0, all_on);
+
+        // 全关：所有范围内 kind 全为 false。
+        let (all_on_ui, _) = cfg.kinds_with(&kinds, session.switches());
+        assert!(apply_kind_action(ToolbarAction::SelectNone, &kinds, None, &all_on_ui, &mut session, &mut cfg, &mut preset, &mut manual_off));
+        let (all_off, _) = cfg.kinds_with(&kinds, session.switches());
+        assert!(render::all_kinds_unselected(&all_off, &kinds));
+        assert!(all_off.iter().all(|v| !*v));
+
+        // 默认：恢复 default_on 的 14 个种类（含不包含 extraction/hatch），并清掉 session 覆盖。
+        assert!(apply_kind_action(ToolbarAction::PresetDefault, &kinds, None, &all_off, &mut session, &mut cfg, &mut preset, &mut manual_off));
+        let (def_after, _) = cfg.kinds_with(&kinds, session.switches());
+        assert_eq!(def_after, kinds.defaults());
+        assert_eq!(def_after.iter().filter(|v| **v).count(), 14);
+        assert!(!def_after[usize::from(kinds.id_of("locations", "extraction").unwrap())]);
+        assert!(!def_after[usize::from(kinds.id_of("locations", "hatch").unwrap())]);
+
+        // 5 个快捷按钮各自只翻转对应的那一个 kind，其它所有 kind 保持不变。
+        for (cat, sub, _) in render::QUICK_KINDS {
+            let before = cfg.kinds_with(&kinds, session.switches()).0;
+            let target = usize::from(kinds.id_of(cat, sub).unwrap());
+            assert!(apply_kind_action(ToolbarAction::QuickKind(cat, sub), &kinds, None, &before, &mut session, &mut cfg, &mut preset, &mut manual_off));
+            let after = cfg.kinds_with(&kinds, session.switches()).0;
+            assert_eq!(after[target], !before[target], "快捷按钮 {sub} 翻转目标 kind");
+            for i in 0..kinds.len() {
+                if i != target {
+                    assert_eq!(after[i], before[i], "快捷按钮 {sub} 不得连带修改其它种类 {i}");
+                }
+            }
+            // 再点一次切回原状。
+            apply_kind_action(ToolbarAction::QuickKind(cat, sub), &kinds, None, &after, &mut session, &mut cfg, &mut preset, &mut manual_off);
+            assert_eq!(cfg.kinds_with(&kinds, session.switches()).0, before);
+        }
+
+        // 类型入口动作绝不改 kinds / session / config。
+        let before_cfg = cfg.clone();
+        assert!(!apply_kind_action(ToolbarAction::Category(render::Category::Containers), &kinds, None, &ui0, &mut session, &mut cfg, &mut preset, &mut manual_off));
+        assert_eq!(cfg.kinds, before_cfg.kinds);
+        assert_eq!(cfg.session_kinds, before_cfg.session_kinds);
+    }
+
+    #[test]
+    fn bottom_right_card_with_self_capture_mask_keeps_gate_legend_and_lock_identical() {
+        let Some(shots_dir) = std::env::var_os("ARCRADAR_SCREENSHOTS_DIR").filter(|s| !s.is_empty()) else {
+            return; // 未提供截图目录的环境（CI 最小环境）不强求真实截图
+        };
+        let Some(data_dir) = std::env::var_os("ARCRADAR_DATA_DIR").filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let img_path = Path::new(&shots_dir).join("raid_blue-gate_L1_plain_01.png");
+        if !img_path.is_file() {
+            return;
+        }
+        let (pack, _) = arcradar_core::data::Pack::open(Path::new(&data_dir)).expect("Pack::open");
+        let pack = std::sync::Arc::new(pack);
+        let bytes = std::fs::read(&img_path).unwrap();
+        let orig = opencv::imgcodecs::imdecode(&opencv::core::Vector::<u8>::from_slice(&bytes), opencv::imgcodecs::IMREAD_COLOR).unwrap();
+
+        let mut eng_plain = Engine::new(pack.clone());
+        let mut base_frame = orig.clone();
+        let mut out_plain = arcradar_core::engine::Frame::default();
+        let mut plain_capture = SelfCapture::default();
+        for i in 0..30 {
+            out_plain = eng_plain.step(&orig, i as f64 * 0.25, &SelfCapture::default()).unwrap();
+            if eng_plain.is_locked() {
+                if i == 0 {
+                    base_frame = orig.clone();
+                }
+                plain_capture.filled = vec![render::toolbar_rect(&eng_plain.layout().unwrap())];
+                break;
+            }
+        }
+        assert!(eng_plain.is_locked(), "baseline engine must lock blue-gate");
+        let lay = eng_plain.layout().unwrap();
+        let panels = out_plain.panels.unwrap_or_else(|| arcradar_core::panels::Panels { legend: None, task: None, window: lay.map_view() });
+        let win = panels.window;
+        // 先用引擎原生门控与面板测量验证：把右下角卡片内容画进真实截图副本（模拟已画在屏幕上的卡片），
+        // 门控 `gate::ui_present` 与图例行数 `icon_runs` 完全不受影响（卡片在它们下方且横向错开图标列）。
+        assert!(arcradar_core::gate::ui_present(&orig, (0, 0), &lay).unwrap(), "gate open on clean frame");
+        let runs_clean = arcradar_core::panels::icon_runs(&orig, (0, 0), &lay, orig.rows()).unwrap();
+
+        // 构造卡片矩形（与 app 真实卡片几何相同）。
+        let now_ms = 1_800_000_000_000i64;
+        let data = crate::event_hud::activity_card_data(Some("blue-gate"), None, None, now_ms, &[]);
+        let card_rect = render::activity_card_rect(&lay, panels.legend, win, (data.live.len().min(2), data.upcoming.len().min(2)), data.offline);
+        assert!(card_rect.intersect(&lay.rect(arcradar_core::gate::TITLE_RECT)).is_empty(), "card must not touch gate title rect");
+        for r in arcradar_core::panels::keepout(&lay) {
+            assert!(card_rect.intersect(&r).is_empty(), "card {card_rect:?} must not intersect keepout {r:?}");
+        }
+        if let Some(leg) = panels.legend {
+            let lm = leg.mask(&win, arcradar_core::layout::ref_px(arcradar_core::panels::LEGEND_PAD_Y, lay.scale));
+            assert!(card_rect.intersect(&lm).is_empty(), "card {card_rect:?} must not intersect legend mask {lm:?}");
+        }
+
+        // 把卡片像素涂到 frame 上（模拟卡片显示在桌面截图里，包含亮文字与深底）。
+        let mut painted = orig.clone();
+        {
+            let roi_rect = opencv::core::Rect::new(card_rect.x0, card_rect.y0, card_rect.width(), card_rect.height());
+            let mut roi = opencv::core::Mat::roi_mut(&mut painted, roi_rect).unwrap();
+            roi.set_to(&opencv::core::Scalar::new(30.0, 22.0, 16.0, 0.0), &opencv::core::no_array()).unwrap();
+        }
+        for y in (card_rect.y0 + 18..card_rect.y1 - 18).step_by(24) {
+            for x in (card_rect.x0 + 20..card_rect.x1 - 90).step_by(4) {
+                let mut p = opencv::core::Mat::roi_mut(&mut painted, opencv::core::Rect::new(x, y, 2, 8)).unwrap();
+                let _ = p.set_to(&opencv::core::Scalar::new(235.0, 235.0, 235.0, 0.0), &opencv::core::no_array());
+            }
+        }
+        let runs_painted = arcradar_core::panels::icon_runs(&painted, (0, 0), &lay, orig.rows()).unwrap();
+        assert_eq!(arcradar_core::panels::regular_rows(&runs_clean, lay.scale), arcradar_core::panels::regular_rows(&runs_painted, lay.scale), "画卡片后门控图标行计数完全一致");
+        assert!(arcradar_core::gate::ui_present(&painted, (0, 0), &lay).unwrap(), "画卡片后地图门控仍成立");
+
+        // 两个独立引擎实例跑同一模拟屏幕：一个卡片未画，一个画卡片但把卡片矩形放进 `SelfCapture.filled`（与 app 每帧传入一致）。
+        let mut e_a = Engine::new(pack.clone());
+        let mut e_b = Engine::new(pack.clone());
+        let mut cap_a = SelfCapture::default();
+        let mut cap_b = SelfCapture { filled: vec![card_rect], sprites: Vec::new() };
+        cap_a.filled.push(render::toolbar_rect(&lay));
+        cap_b.filled.push(render::toolbar_rect(&lay));
+        let mut last_a = arcradar_core::engine::Frame::default();
+        let mut last_b = arcradar_core::engine::Frame::default();
+        for i in 0..25 {
+            last_a = e_a.step(&orig, 100.0 + i as f64 * 0.25, &cap_a).unwrap();
+            last_b = e_b.step(&painted, 100.0 + i as f64 * 0.25, &cap_b).unwrap();
+        }
+        assert_eq!(e_a.key(), e_b.key(), "画卡片并加入 self.filled 后引擎锁定参考图 key 完全一致");
+        assert_eq!(e_a.is_locked(), e_b.is_locked());
+        assert_eq!(last_a.open, last_b.open);
+        let la = e_a.transform().unwrap();
+        let lb = e_b.transform().unwrap();
+        assert!((la.scale - lb.scale).abs() < 1e-6 && (la.tx - lb.tx).abs() < 1e-4 && (la.ty - lb.ty).abs() < 1e-4, "自掩膜后变换完全一致: {la:?} vs {lb:?}");
+        let pa = last_a.panels.unwrap();
+        let pb = last_b.panels.unwrap();
+        assert_eq!(pa.legend.map(|l| (l.top, l.bottom, l.left, l.rows)), pb.legend.map(|l| (l.top, l.bottom, l.left, l.rows)), "图例测量结果完全一致（活动行/active_bits 来源不受影响）");
+        let _ = (plain_capture, &mut base_frame);
     }
 
     #[test]

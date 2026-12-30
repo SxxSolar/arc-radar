@@ -118,6 +118,8 @@ pub struct Candidate {
     pub reference: Reference,
     /// 含有图像的参考图像素范围；落在它之外的角点不跟踪。
     pub pic: Rect,
+    /// 参考图实际非黑内容的外接框（剔除四周纯黑边与孤立星点）；外观采样与覆盖率按它计算。
+    pub content: Rect,
     /// 计算特征所用的图像。文件格式由数据层负责。
     pub gray: Mat,
     /// 世界坐标 ↔ 参考图坐标的几何关系。
@@ -186,6 +188,7 @@ impl RefSource for InMemory {
                 descriptors: c.reference.descriptors.clone(),
             },
             pic: c.pic,
+            content: c.content,
             gray: c.gray.clone(),
             geo: c.geo,
             corners: c.corners.clone(),
@@ -300,8 +303,8 @@ enum State {
 enum Search {
     /// 探测还没试过的参考图，每帧一张。
     Sweeping,
-    /// 所有参考图都落空，且地图视图自上次探测以来没有变化。什么都不探测：
-    /// 同一个视图再探一次还会落空。
+    /// 所有参考图都落空，且地图视图自上次探测以来没有变化。短期跳过重复探测，
+    /// 超过 [`STILL_VIEW_RESCAN_PERIOD_S`] 仍未锁定时清空已试列表重扫一次。
     Waiting,
     /// 所有参考图都落空，随后地图视图变了。只重试记住的那张参考图，而且只在视图变化时
     /// 重试；视图停止变化满 [`SETTLE_S`] 后开始新一轮扫描。
@@ -744,15 +747,23 @@ impl Engine {
             }
             Search::Waiting => {
                 if !changed {
-                    out.note = Some("no reference matched, map view unchanged".into());
-                    return Ok(());
+                    // 静止视图也不能永久不再扫：偶发采样/光照/缩放收敛末帧曾让整轮误拒时，周期性清空重扫。
+                    if now - self.last_probe_at >= STILL_VIEW_RESCAN_PERIOD_S {
+                        self.tried.clear();
+                        self.search = Search::Sweeping;
+                        first
+                    } else {
+                        out.note = Some("no reference matched, map view unchanged".into());
+                        return Ok(());
+                    }
+                } else {
+                    self.search = Search::Settling { since: now };
+                    if !due {
+                        out.note = Some("map view changed, re-probe pending".into());
+                        return Ok(());
+                    }
+                    first
                 }
-                self.search = Search::Settling { since: now };
-                if !due {
-                    out.note = Some("map view changed, re-probe pending".into());
-                    return Ok(());
-                }
-                first
             }
             Search::Settling { since } => {
                 if changed {
@@ -927,7 +938,7 @@ impl Engine {
         let mut own_masks = work_masks.clone();
         own_masks.extend(to_work(&own.filled, map_view, scale));
         own_masks.extend(to_work(&own.sprites, map_view, scale));
-        let seen = track::appearance(anchor, &work, t.transform, scale, &own_masks)?;
+        let seen = track::appearance_with_bounds(anchor, &work, t.transform, scale, &own_masks, candidate.content)?;
         if compact_hit.is_some() {
             // 小尺度稀疏参考图的缩略图采纳门：光流内点与残差已在上面通过；尺度下限放宽到
             // 0.12，再拒绝尺度荒谬或对手图层在同一帧上有强 SIFT 拟合（≥ 50 内点且光流与
@@ -966,39 +977,49 @@ impl Engine {
             // 视图对不上（蓝门地表视图把 `blue-gate_0_whole` 压到 0.547 只有 35 个 SIFT 内点，外观
             // mismatch 1.97；另一层真实拟合有 100+ 内点）。弱内点候选若外观绝对度量不成立或投出的
             // 非黑内容覆盖不到窗口 60% 面积，拒绝采纳并继续搜索下一图层/参考图。
-            let pic_screen = {
+            // 覆盖率按参考图实际非黑内容外框（而非含四周黑边与大偏移的 `pic`）计算，并统计内点在窗口内的集中度。
+            let content_screen = {
                 let s = t.transform.scale;
                 let (tx, ty) = (
                     t.transform.tx + map_view.x0 as f64,
                     t.transform.ty + map_view.y0 as f64,
                 );
                 Rect::new(
-                    (candidate.pic.x0 as f64 * s + tx).floor() as i32,
-                    (candidate.pic.y0 as f64 * s + ty).floor() as i32,
-                    (candidate.pic.x1 as f64 * s + tx).ceil() as i32,
-                    (candidate.pic.y1 as f64 * s + ty).ceil() as i32,
+                    (candidate.content.x0 as f64 * s + tx).floor() as i32,
+                    (candidate.content.y0 as f64 * s + ty).floor() as i32,
+                    (candidate.content.x1 as f64 * s + tx).ceil() as i32,
+                    (candidate.content.y1 as f64 * s + ty).ceil() as i32,
                 )
             };
             let win_area = (window.width().max(0) as f64) * (window.height().max(0) as f64);
-            let inter = pic_screen.intersect(window);
+            let inter = content_screen.intersect(window);
             let coverage = if win_area > 0.0 {
                 (inter.width().max(0) as f64 * inter.height().max(0) as f64) / win_area
             } else {
                 0.0
             };
-            let scale_ok = t.transform.scale >= 0.25 && t.transform.scale <= MAX_LOCK_SCALE;
-            let weak_reject = m.inliers < WEAK_LOCK_MIN_SIFT_INLIERS
-                && (seen.map_or(true, |a| !a.agrees() || a.mismatch > WEAK_LOCK_MAX_MISMATCH)
-                    || coverage < WEAK_LOCK_MIN_PIC_COVERAGE);
-            if !scale_ok || weak_reject {
+            let scale_min = MIN_LOCK_SCALE;
+            let scale_ok = t.transform.scale >= scale_min && t.transform.scale <= MAX_LOCK_SCALE;
+            // 「真弱候选」判据（覆盖率绝不单独一票否决）：
+            // - 内点 ≥ 50：SIFT 几何证据充分，直接放行（不再因 pic 外圈黑边拉大分母导致 coverage 低而误拒）；
+            // - 内点 < 50 但外观通过（mismatch ≤ MAX_MISMATCH 且 correlation ≥ MIN_CORRELATION）：放行；
+            // - 内点 < 50 且 `seen` 为 `None`（投出的内容小于外观网格下限而测不了外观，注意不是外观不符）：
+            //   只要锚定光流一致内点 ≥ 120 且 `layer_wins` 不判对手更强即放行（覆盖 0.14–0.22 倍极小矿洞缩略图）；
+            // - 内点 < 50 且外观明确不符（如地表视图压到地下参考图上凑出 35 个内点、mismatch 0.81 > 0.54）：拒绝，继续探下一图层。
+            let small_scale_track_only = seen.is_none() && t.inliers >= WEAK_LOCK_TRACK_CONSENSUS_INLIERS;
+            let appearance_passes = seen.as_ref().is_some_and(|a| a.agrees());
+            let match_weak = m.inliers < WEAK_LOCK_MIN_SIFT_INLIERS && !(appearance_passes || small_scale_track_only);
+            self.last_rival_at = now;
+            if !scale_ok || match_weak {
                 self.missed(&key, true);
                 out.note = Some(format!(
-                    "lock not adopted, implausible scale or weak candidate: {key} (sift inliers {}, scale {:.4}, pic coverage {:.2}, appearance mismatch {:.3} correlation {:.3})",
+                    "lock not adopted, implausible scale or weak candidate: {key} (sift inliers {}, track inliers {}, scale {:.4}, content coverage {:.2}, appearance mismatch {:.3} correlation {:.3})",
                     m.inliers,
+                    t.inliers,
                     t.transform.scale,
                     coverage,
-                    seen.map_or(f64::NAN, |a| a.mismatch),
-                    seen.map_or(f64::NAN, |a| a.correlation),
+                    seen.as_ref().map_or(f64::NAN, |a| a.mismatch),
+                    seen.as_ref().map_or(f64::NAN, |a| a.correlation),
                 ));
                 return Ok(());
             }
@@ -1245,7 +1266,7 @@ impl Engine {
         else {
             return Ok(false);
         };
-        let app = track::appearance(anchor, work, t.transform, scale, masks)?;
+        let app = track::appearance_with_bounds(anchor, work, t.transform, scale, masks, loaded.candidate.content)?;
         // 对手不仅要有强拟合，自身绝对外观也要通过（普通地表图层对同轮廓的另一层视图
         // mismatch 常达 0.3–0.6，单凭光流内点会误判）。
         Ok(app.is_some_and(|a| a.agrees()))
@@ -1595,13 +1616,17 @@ pub const INITIAL_REFINE_LOCK_STEPS: u8 = 3;
 /// 掩膜就过期了，外观度量说明的更多是运动而不是图层。
 pub const LAYER_CHECK_MAX_SHIFT: f64 = 20.0;
 
-/// 确认内点低于该值时视为弱候选：必须同时通过外观绝对校验且投出的参考图内容覆盖
-/// 足够窗口面积，否则拒绝锁定（防止局部建筑特征把地图错锁到另一层参考图）。
+/// 确认内点低于该值且外观校验不通过时才视为「匹配弱」候选；内点强或外观好的候选不被覆盖率单独否决。
 pub const WEAK_LOCK_MIN_SIFT_INLIERS: i32 = 50;
-/// 弱候选允许的最大外观不匹配度。
-pub const WEAK_LOCK_MAX_MISMATCH: f64 = 0.80;
-/// 弱候选投影出的参考图 `pic` 至少覆盖地图窗口的面积比例。
-pub const WEAK_LOCK_MIN_PIC_COVERAGE: f64 = 0.60;
+/// 锚定光流在候选自身角点上的一致内点数下限：达到该数且已通过残差门时，即使候选投影太小测不了外观，
+/// 也不按弱内点否决（仍须通过对手图层强度复核）。
+pub const WEAK_LOCK_TRACK_CONSENSUS_INLIERS: i32 = 120;
+/// 普通路径最小锁定尺度（原参考图像素 → 屏幕像素）：与紧凑稀疏路径 `COMPACT_MIN_SCALE` 对齐到 0.12，
+/// 低于原先写死的 0.25 的地下稍缩缩放不再一刀切拒绝；防误锁由外观一致性（mismatch/correlation）与图层比较保证。
+pub const MIN_LOCK_SCALE: f64 = COMPACT_MIN_SCALE;
+/// 静止未锁定视图在 [`Search::Waiting`] 下每隔多少秒清空一次已试列表重新扫描（秒），
+/// 防止某一轮全部参考图恰好被弱门误拒后永远停在 `no reference matched, map view unchanged`。
+pub const STILL_VIEW_RESCAN_PERIOD_S: f64 = 2.0;
 
 /// `whole` 参考图特征数低于该值时视为非黑内容稀疏的参考图，允许在缩略图上走预缩小交叉印证探测。
 pub const SPARSE_REF_MAX_KEYPOINTS: usize = 3500;
@@ -1677,6 +1702,58 @@ impl Drop for PoolGuard {
     }
 }
 
+/// 计算参考图实际非黑内容的外接框：先对亮度 ≥ 18 的像素做形态学开运算去掉孤立星点/散点，
+/// 再取亮像素包围盒；若内容过少或几乎全图有内容则退回整幅图。
+pub fn nonblack_content_rect(gray: &Mat) -> Rect {
+    use opencv::core::{Scalar, count_non_zero};
+    let full = Rect::new(0, 0, gray.cols(), gray.rows());
+    if gray.empty() || gray.cols() < 16 || gray.rows() < 16 {
+        return full;
+    }
+    let mut mask = Mat::default();
+    if opencv::core::in_range(gray, &Scalar::all(18.0), &Scalar::all(255.0), &mut mask).is_err() {
+        return full;
+    }
+    // 用 7x7 结构元做开运算去除零散亮点，保留成片的地图内容。
+    if let Ok(kernel) = opencv::imgproc::get_structuring_element_def(
+        opencv::imgproc::MORPH_RECT,
+        opencv::core::Size::new(7, 7),
+    ) {
+        let mut opened = Mat::default();
+        if opencv::imgproc::morphology_ex_def(&mask, &mut opened, opencv::imgproc::MORPH_OPEN, &kernel).is_ok() {
+            mask = opened;
+        }
+    }
+    if count_non_zero(&mask).unwrap_or(0) < 64 {
+        return full;
+    }
+    let mut pts = opencv::core::Vector::<opencv::core::Point>::new();
+    if opencv::core::find_non_zero(&mask, &mut pts).is_err() || pts.is_empty() {
+        return full;
+    }
+    let mut xs: Vec<i32> = Vec::with_capacity(pts.len());
+    let mut ys: Vec<i32> = Vec::with_capacity(pts.len());
+    for p in pts.iter() {
+        xs.push(p.x);
+        ys.push(p.y);
+    }
+    xs.sort_unstable();
+    ys.sort_unstable();
+    let n = xs.len();
+    // 0.5% 分位修剪掉边缘零星噪点。
+    let trim = (n / 200).min(n.saturating_sub(1) / 4);
+    let x0 = xs[trim].clamp(0, gray.cols());
+    let x1 = (xs[n - 1 - trim] + 1).clamp(x0 + 1, gray.cols());
+    let y0 = ys[trim].clamp(0, gray.rows());
+    let y1 = (ys[n - 1 - trim] + 1).clamp(y0 + 1, gray.rows());
+    let r = Rect::new(x0, y0, x1, y1);
+    if r.width() < 24 || r.height() < 24 {
+        full
+    } else {
+        r
+    }
+}
+
 /// 缩放到长边为 `size` 像素的地图视图，灰度，以及换算回屏幕像素的缩放。
 ///
 /// `frame` 是 BGR 或截屏的 BGRA；地图视图在读取处转成灰度。先把裁剪出的区域转灰度再对
@@ -1743,6 +1820,7 @@ mod tests {
             layer,
             reference,
             pic: Rect::new(0, 0, gray.cols(), gray.rows()),
+            content: nonblack_content_rect(&gray),
             gray,
             geo: Geo {
                 map: MapRect {

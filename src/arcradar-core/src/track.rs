@@ -731,14 +731,27 @@ pub fn appearance(
     work_scale: f64,
     masks: &[Rect],
 ) -> opencv::Result<Option<Appearance>> {
+    appearance_with_bounds(anchor, frame_gray, transform, work_scale, masks, anchor.pic)
+}
+
+/// 与 [`appearance`] 相同，但外观采样矩形由调用方指定（如参考图实际非黑内容外框 `content`，
+/// 避免参考图四周大面积黑边稀释外观相关性或制造无纹理平坦块导致无法评判）。
+pub fn appearance_with_bounds(
+    anchor: &Anchor,
+    frame_gray: &Mat,
+    transform: Similarity,
+    work_scale: f64,
+    masks: &[Rect],
+    bounds: Rect,
+) -> opencv::Result<Option<Appearance>> {
     let (w, h) = (frame_gray.cols(), frame_gray.rows());
     // 图像范围换成工作像素，向内收一个像素以免比较到扭曲自身的边缘，再截成整块。
     let to_work = |v: f64, t: f64| (v * transform.scale + t) * work_scale;
     let area = Rect::new(
-        to_work(anchor.pic.x0 as f64, transform.tx).floor() as i32 + 1,
-        to_work(anchor.pic.y0 as f64, transform.ty).floor() as i32 + 1,
-        to_work(anchor.pic.x1 as f64, transform.tx).ceil() as i32 - 1,
-        to_work(anchor.pic.y1 as f64, transform.ty).ceil() as i32 - 1,
+        to_work(bounds.x0 as f64, transform.tx).floor() as i32 + 1,
+        to_work(bounds.y0 as f64, transform.ty).floor() as i32 + 1,
+        to_work(bounds.x1 as f64, transform.tx).ceil() as i32 - 1,
+        to_work(bounds.y1 as f64, transform.ty).ceil() as i32 - 1,
     )
     .clipped(&Rect::new(0, 0, w, h));
     let (nx, ny) = (area.width() / APPEARANCE_BLOCK, area.height() / APPEARANCE_BLOCK);

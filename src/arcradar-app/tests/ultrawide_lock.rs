@@ -110,7 +110,7 @@ fn ultrawide_shots_lock_expected_reference_and_keep_markers_in_window() {
 fn drawn_markers_with_render_visible_filter_never_touch_bottom_bar_or_outside_window() {
     use arcradar_core::layout::Rect;
     use arcradar_core::markers;
-    use arcradar_core::panels::{self, keepout};
+    use arcradar_core::panels::keepout;
 
     let Ok(shots) = std::env::var("ARCRADAR_SCREENSHOTS_DIR") else {
         eprintln!("skip visible filter test: ARCRADAR_SCREENSHOTS_DIR unset");

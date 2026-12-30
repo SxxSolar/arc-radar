@@ -427,8 +427,8 @@ def main() -> int:
 
     kinds = parse_kinds(ROOT / "docs" / "KINDS.md")
     default_on = sum(1 for k in kinds if k["default"])
-    if len(kinds) != 83 or default_on != 15:
-        log(f"docs/KINDS.md parsed to {len(kinds)} kinds, {default_on} default-on; expected 83 / 15")
+    if len(kinds) != 83 or default_on != 14:
+        log(f"docs/KINDS.md parsed to {len(kinds)} kinds, {default_on} default-on; expected 83 / 14")
         return 2
     (out / "kinds.json").write_text(json.dumps(kinds, ensure_ascii=False, indent=1), encoding="utf-8")
 

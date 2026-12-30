@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, RegisterClassExW, SendMessageW, SetWindowPos, TranslateMessage, WindowFromPoint,
     CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HWND_TOPMOST, MA_NOACTIVATE, MSG, PM_REMOVE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WNDCLASSEXW, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WM_MOUSEACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{w, PCWSTR};
@@ -57,6 +57,7 @@ fn scene(output: &OutputInfo, wobble: f32) -> Scene {
             shape: Shape::Disc,
             color: [51, 255, 115],
             ring: None,
+            rim: 0.0,
             alpha: 1.0,
         }],
         texts: vec![Text {
@@ -299,27 +300,32 @@ fn toolbar_checks(
     let lay = *arcradar_core::engine::layouts(w, h)
         .first()
         .ok_or("no layout for the output")?;
-    let rect = render::toolbar_rect(&lay);
-    let mut bar = Overlay::create_toolbar(device, output.rect, rect).map_err(|e| format!("工具栏创建失败: {e}"))?;
+    let init_rect = render::toolbar_rect(&lay);
+    let mut bar = Overlay::create_toolbar(device, output.rect, init_rect).map_err(|e| format!("工具栏创建失败: {e}"))?;
     let kinds = KindTable::builtin();
+    let defaults = kinds.defaults();
+    // 自检窄薄一行直显工具条：窗口矩形就是窄工具条矩形，直接处于可点击态（无需悬停展开抽屉）。
     let built = render::toolbar(&ToolbarInput {
         lay: &lay,
-        mode: "安保协议",
-        status: "专属点位 50 个",
-        own: true,
-        categories: render::category_counts(&kinds, &kinds.defaults()),
-        preset: "默认",
-        icon_scale: 1.0,
-        badge_alpha: 1.0,
+        map_zh: "蓝门",
         recognition: None,
+        kinds: &kinds,
+        enabled: &defaults,
+        categories: render::category_counts(&kinds, &defaults),
+        preset: "默认",
+        category_open: None,
+        right_limit: render::safe_right_limit(&lay, None),
     });
+    let _ = Category::Containers;
+    let rect = built.rect;
+    bar.set_target_rect(output.rect.left, output.rect.top, rect);
+    bar.set_click_through(false);
+    bar.set_hot_rects(&built.hot_rects_local());
     bar.show();
     bar.render(&built.scene)?;
     bar.retop();
     pump(150);
 
-    // 该窗口就是工具栏矩形，不多不少，样式是工具栏定义的那些：它参与命中测试（既不透明
-    // 也不分层），而且从不激活。
     let (mut win, ex) = (RECT::default(), unsafe { GetWindowLongPtrW(bar.hwnd, GWL_EXSTYLE) } as u32);
     unsafe { let _ = GetWindowRect(bar.hwnd, &mut win); }
     let want = RECT {
@@ -330,7 +336,6 @@ fn toolbar_checks(
     };
     let styles = [
         ("WS_EX_TRANSPARENT", WS_EX_TRANSPARENT.0, false),
-        ("WS_EX_LAYERED", WS_EX_LAYERED.0, false),
         ("WS_EX_NOACTIVATE", WS_EX_NOACTIVATE.0, true),
         ("WS_EX_TOOLWINDOW", WS_EX_TOOLWINDOW.0, true),
         ("WS_EX_TOPMOST", WS_EX_TOPMOST.0, true),
@@ -396,8 +401,8 @@ fn toolbar_checks(
     // 1. 落在胶囊上的点击到达工具栏，而不到下层窗口。
     let fg_before = unsafe { GetForegroundWindow() };
     let (px, py) = built
-        .centre(ToolbarAction::Category(Category::Containers))
-        .ok_or("the toolbar has no container pill")?;
+        .centre(ToolbarAction::QuickKind("containers", "weapon_case"))
+        .ok_or("the toolbar has no quick weapon-case pill")?;
     let on_pill = POINT { x: output.rect.left + px, y: output.rect.top + py };
     let hit_pill = unsafe { WindowFromPoint(on_pill) };
     let probe_before = PROBE_CLICKS.load(Ordering::SeqCst);
@@ -407,10 +412,10 @@ fn toolbar_checks(
     let probe_seen = PROBE_CLICKS.load(Ordering::SeqCst) - probe_before;
     let landed = clicks
         .first()
-        .map(|(x, y)| built.hit(x + rect.x0, y + rect.y0) == Some(ToolbarAction::Category(Category::Containers)))
+        .map(|(x, y)| built.hit(x + rect.x0, y + rect.y0) == Some(ToolbarAction::QuickKind("containers", "weapon_case")))
         .unwrap_or(false);
     println!(
-        "  click at ({}, {}) on the container pill: WindowFromPoint={hit_pill:?} (toolbar={:?}), toolbar got {} click(s) on that pill: {}, probe got {probe_seen}",
+        "  click at ({}, {}) on the weapon-case pill: WindowFromPoint={hit_pill:?} (toolbar={:?}), toolbar got {} click(s) on that pill: {}, probe got {probe_seen}",
         on_pill.x, on_pill.y, bar.hwnd, clicks.len(), landed
     );
     println!(
@@ -464,6 +469,25 @@ fn toolbar_checks(
         answer.0,
         MA_NOACTIVATE,
         if fg_before == fg_after && answer.0 == MA_NOACTIVATE as isize { "PASS" } else { "FAIL" }
+    );
+
+    // 4. F10 隐藏工具条（鼠标穿透态）：整窗鼠标穿透，落在原工具条矩形上的点击穿透到下层窗口、不到工具栏。
+    bar.set_click_through(true);
+    bar.retop();
+    pump(150);
+    let hit_collapsed = unsafe { WindowFromPoint(on_pill) };
+    let probe_before_c = PROBE_CLICKS.load(Ordering::SeqCst);
+    click_at(on_pill);
+    pump(150);
+    let probe_seen_c = PROBE_CLICKS.load(Ordering::SeqCst) - probe_before_c;
+    let bar_seen_c = bar.take_clicks().len();
+    println!(
+        "  collapsed pass-through bar at ({}, {}): WindowFromPoint={hit_collapsed:?} (toolbar={:?}), probe got {probe_seen_c}, toolbar got {bar_seen_c}",
+        on_pill.x, on_pill.y, bar.hwnd
+    );
+    println!(
+        "  collapsed bar is fully click-through to the window underneath: {}",
+        if hit_collapsed != bar.hwnd && probe_seen_c > 0 && bar_seen_c == 0 { "PASS" } else { "FAIL" }
     );
 
     unsafe {

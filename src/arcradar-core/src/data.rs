@@ -384,6 +384,7 @@ impl RefSource for Pack {
             layer: loaded.meta.layer,
             reference: loaded.reference,
             pic: loaded.pic,
+            content: crate::engine::nonblack_content_rect(&loaded.gray),
             gray: loaded.gray,
             geo: loaded.geo,
             corners: loaded.corners,

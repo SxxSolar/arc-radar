@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use capture::{DesktopDup, GdiCapture, OutputInfo};
 use overlay::Overlay;
-use opencv::core::Mat;
+use opencv::core::{Mat, Scalar, Vector};
 use opencv::prelude::*;
 use timing::{print_table, Series};
 #[cfg(not(debug_assertions))]
@@ -59,7 +59,7 @@ ArcRadar
   arcradar-app --ocr-row <image>         read the legend's event row of one still (Windows OCR)
   arcradar-app --selftest                check the overlay's interaction guarantees
   arcradar-app --bench                   time the capture paths
-  arcradar-app --event-hud-shot <dir>     render the event HUD into real D2D windows and save screenshots
+  arcradar-app --ui-preview-shot <dir>   render offline UI preview screenshots onto clean map stills
 
 Options
   --monitor <n>      target monitor, 1 = primary (default: the configured monitor)
@@ -106,7 +106,6 @@ struct Args {
     ocr_row: Option<String>,
     selftest: bool,
     bench: bool,
-    event_hud_shot: Option<String>,
     ui_preview_shot: Option<String>,
     #[cfg(debug_assertions)]
     assets_shot: Option<String>,
@@ -164,7 +163,6 @@ fn parse_args() -> Result<Args, String> {
             "--ocr-row" => a.ocr_row = Some(value("--ocr-row", &mut i)?),
             "--selftest" => a.selftest = true,
             "--bench" => a.bench = true,
-            "--event-hud-shot" => a.event_hud_shot = Some(value("--event-hud-shot", &mut i)?),
             "--ui-preview-shot" => a.ui_preview_shot = Some(value("--ui-preview-shot", &mut i)?),
             #[cfg(debug_assertions)]
             "--assets-shot" => a.assets_shot = Some(value("--assets-shot", &mut i)?),
@@ -564,668 +562,451 @@ fn run_bench(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-/// `--event-hud-shot <out_dir>`：用真实的 `Overlay`（`Layer::EventHud`）Direct2D 窗口把悬浮窗渲染到桌面，
-/// 背景为一张铺满窗口的真实游戏截图，GDI 截取 DWM 合成后的画面，输出：
-/// - `hud-unlocked.png`（解锁移动位置态：关注星标、分组、倒计时）
-/// - `hud-opacity-100.png`（高不透明度 100%，锁定态）
-/// - `hud-opacity-30.png`（低不透明度 30%，锁定态）
-/// - `hud-opacity-compare.png`（同一背景上 100% 与 30% 并排对比）
-/// - `hud-hidden.png`（悬浮窗隐藏：整屏只有背景）
-/// - `hud-schedule-unavailable.png`（排期不可用状态）
-/// - `hud-followed.png` / `hud-follow-compare.png`（关注星标前后对比）
-/// 环境变量 `ARCRADAR_HUD_MAP_FOR_SHOT=dam` 可让高不透明度主图按该地图展示「进行中」与「即将开始」。
-fn run_event_hud_shot(args: &Args) -> Result<(), String> {
-    use arcradar_core::events::Schedule;
-    use opencv::core::{Mat, Point, Scalar, Size, Vector};
-    use windows::Win32::Foundation::{LRESULT, LPARAM, WPARAM};
-    use opencv::imgproc::{INTER_AREA, resize};
-    use windows::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC,
-        SRCCOPY, SelectObject, SetDIBitsToDevice,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, HWND_TOPMOST, MoveWindow, RegisterClassExW, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW, SetWindowPos, ShowWindow,
-        WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    };
-
-    let out_dir = PathBuf::from(args.event_hud_shot.as_deref().unwrap_or(".scratch/hud-shots"));
-    std::fs::create_dir_all(&out_dir).map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
-
-    let schedule = std::env::var("ARCRADAR_HUD_SCHEDULE_SAMPLE")
-        .ok()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|body| {
-            // 样本的 serverTime 是抓包时刻；把整份时间窗平移到「现在」，让真实样本也能显示进行中/倒计时。
-            Schedule::parse(&body, app::now()).map(|mut s| {
-                let target_now = (app::now() * 1000.0) as i64;
-                let shift = target_now.saturating_sub(s.server_time_ms);
-                for e in s.ongoing.iter_mut().chain(s.upcoming.iter_mut()) {
-                    if !e.manual {
-                        e.start_ms = e.start_ms.saturating_add(shift);
-                        e.end_ms = e.end_ms.saturating_add(shift);
-                    }
-                }
-                s.server_time_ms = target_now;
-                s
-            })
-            .ok()
-        })
-        .unwrap_or_else(|| {
-            let now_ms = (app::now() * 1000.0) as i64;
-            let body = serde_json::json!({
-                "code": 0,
-                "data": {
-                    "serverTime": now_ms,
-                    "ongoing": [
-                        {"mapId":"TheDam","eventName":"收获季节","eventNameEn":"Harvest Season","startTime": now_ms - 600_000, "endTime": now_ms + 18*60_000},
-                        {"mapId":"TheDam","eventName":"收割者","eventNameEn":"Harvester","startTime": now_ms - 300_000, "endTime": now_ms + 9*60_000 + 42_000},
-                        {"mapId":"TheDam","eventName":"鸟城","eventNameEn":"Bird City","startTime": now_ms - 60_000, "endTime": now_ms + 22*60_000}
-                    ],
-                    "upcoming": [
-                        {"mapId":"TheDam","eventName":"夜间奇袭","eventNameEn":"Night Raid","startTime": now_ms + 4*60_000 + 25_000, "endTime": now_ms + 34*60_000},
-                        {"mapId":"TheDam","eventName":"上锁的大门","eventNameEn":"Locked Gate","startTime": now_ms + 31*60_000, "endTime": now_ms + 61*60_000},
-                        {"mapId":"Spaceport","eventName":"收获季节","eventNameEn":"Harvest Season","startTime": now_ms + 6*60_000, "endTime": now_ms + 36*60_000},
-                        {"mapId":"BuriedCity","eventName":"“族母”","eventNameEn":"Matriarch","startTime": now_ms + 12*60_000, "endTime": now_ms + 42*60_000},
-                        {"mapId":"TheBlueGate","eventName":"深度探测","eventNameEn":"Landing ProbesFinalFight","startTime": now_ms + 26*60_000, "endTime": now_ms + 56*60_000},
-                        {"mapId":"TheBlueGate","eventName":"绝境女王","eventNameEn":"HarvesterHell","startTime": now_ms + 8*60_000, "endTime": now_ms + 38*60_000}
-                    ]
-                }
-            })
-            .to_string();
-            Schedule::parse(&body, app::now()).expect("synthetic schedule parses")
-        });
-    let now_ms = schedule.server_time_ms + ((app::now() - schedule.fetched) * 1000.0) as i64;
-
-    let pack = arcradar_core::data::Pack::open(&data_dir(args.data.as_deref()))
-        .map_err(|e| format!("Pack::open failed: {e}"))?
-        .0;
-    let map_zh = |id: &str| pack.manifest.maps.get(id).map(|m| m.zh.clone()).unwrap_or_else(|| id.to_string());
-
-    let bg_path = std::env::var("ARCRADAR_HUD_BG")
-        .ok()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            if let Ok(p) = std::env::var("ARCRADAR_SHOT_PLAIN") {
-                return PathBuf::from(p);
-            }
-            PathBuf::from("screenshots/raid_dam_L0_plain_01.png")
-        });
-    let bg_bytes = std::fs::read(&bg_path).map_err(|e| format!("cannot read background {}: {e}", bg_path.display()))?;
-    let bg = opencv::imgcodecs::imdecode(&Vector::<u8>::from_slice(&bg_bytes), opencv::imgcodecs::IMREAD_COLOR)
-        .map_err(|e| format!("decode bg: {e}"))?;
-    const W: i32 = 1280;
-    const H: i32 = 720;
-    let mut bg_resized = Mat::default();
-    resize(&bg, &mut bg_resized, Size::new(W, H), 0.0, 0.0, INTER_AREA).map_err(|e| format!("resize: {e}"))?;
-
-    let device = capture::create_device().map_err(|e| format!("D3D11 device: {e}"))?.0;
-    let out_info = target_output(args)?;
-    let base_x = out_info.rect.left + 60;
-    let base_y = out_info.rect.top + 60;
-
-    unsafe extern "system" fn bg_wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        if msg == windows::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND {
-            return LRESULT(1);
-        }
-        unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wp, lp) }
-    }
-
-    unsafe {
-        let module = GetModuleHandleW(None).map_err(|e| format!("module: {e}"))?;
-        let class_w: Vec<u16> = "ArcRadarHudShotBg".encode_utf16().chain(Some(0)).collect();
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(bg_wndproc),
-            hInstance: module.into(),
-            lpszClassName: windows::core::PCWSTR(class_w.as_ptr()),
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
-        let hwnd_bg = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-            windows::core::PCWSTR(class_w.as_ptr()),
-            windows::core::w!("ArcRadar HUD shot background"),
-            WS_POPUP,
-            base_x,
-            base_y,
-            W,
-            H,
-            None,
-            None,
-            Some(module.into()),
-            None,
-        )
-        .map_err(|e| format!("bg window: {e}"))?;
-        let _ = MoveWindow(hwnd_bg, base_x, base_y, W, H, true);
-        let _ = ShowWindow(hwnd_bg, SW_SHOW);
-        let _ = SetWindowPos(hwnd_bg, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-
-        // 直接在背景窗口的客户区 DC 上绘制（窗口自己保存像素，重绘不被后续遮挡擦除）。
-        let draw_bg = |mat: &Mat| -> Result<(), String> {
-            {
-                let hdc = windows::Win32::Graphics::Gdi::GetDC(Some(hwnd_bg));
-                let tmp_dc = CreateCompatibleDC(Some(hdc));
-                let tmp_bmp = CreateCompatibleBitmap(hdc, W, H);
-                let old_tmp = SelectObject(tmp_dc, tmp_bmp.into());
-                let mut bgr24 = vec![0u8; (W * H * 3) as usize];
-                std::ptr::copy_nonoverlapping(mat.data(), bgr24.as_mut_ptr(), bgr24.len());
-                let bmi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: W,
-                        biHeight: -H,
-                        biPlanes: 1,
-                        biBitCount: 24,
-                        biCompression: BI_RGB.0 as u32,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                SetDIBitsToDevice(
-                    tmp_dc, 0, 0, W as u32, H as u32,
-                    0, 0, 0, H as u32,
-                    bgr24.as_ptr() as *const core::ffi::c_void,
-                    &bmi,
-                    DIB_RGB_COLORS,
-                );
-                BitBlt(hdc, 0, 0, W, H, Some(tmp_dc), 0, 0, SRCCOPY).map_err(|e| format!("BitBlt bg wnd: {e}"))?;
-                SelectObject(tmp_dc, old_tmp);
-                let _ = DeleteObject(tmp_bmp.into());
-                let _ = DeleteDC(tmp_dc);
-                windows::Win32::Graphics::Gdi::ReleaseDC(Some(hwnd_bg), hdc);
-                Ok(())
-            }
-        };
-
-        draw_bg(&bg_resized)?;
-        pump_win(250);
-
-        let mut ov = Overlay::create_event_hud(
-            &device,
-            (base_x + 28, base_y + 28),
-            event_hud::HUD_WIDTH,
-            560,
-            true,
-            true,
-            1.0,
-        )
-        .map_err(|e| format!("create hud: {e}"))?;
-
-        let grab_composited = |rect_left: i32, rect_top: i32, w: i32, h: i32| -> Result<Vec<u8>, String> {
-            {
-                let screen = GetDC(None);
-                let mem = CreateCompatibleDC(Some(screen));
-                let bmp = CreateCompatibleBitmap(screen, w, h);
-                let old = SelectObject(mem, bmp.into());
-                BitBlt(mem, 0, 0, w, h, Some(screen), rect_left, rect_top, SRCCOPY).map_err(|e| format!("grab BitBlt: {e}"))?;
-                let mut info = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: w,
-                        biHeight: -h,
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0 as u32,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let mut buf = vec![0u8; (w * h * 4) as usize];
-                let got = GetDIBits(mem, bmp, 0, h as u32, Some(buf.as_mut_ptr() as *mut core::ffi::c_void), &mut info, DIB_RGB_COLORS);
-                SelectObject(mem, old);
-                let _ = DeleteObject(bmp.into());
-                let _ = DeleteDC(mem);
-                ReleaseDC(None, screen);
-                if got == 0 { return Err("GetDIBits returned 0".to_string()); }
-                Ok(buf)
-            }
-        };
-
-        fn bgra_to_mat(bgra: &[u8], w: i32, h: i32) -> Result<Mat, String> {
-            let total_bytes = (w * h * 4) as usize;
-            let slice = &bgra[..total_bytes];
-            let mut m = unsafe { Mat::new_rows_cols(h, w, opencv::core::CV_8UC4).map_err(|e| e.to_string())? };
-            unsafe { std::ptr::copy_nonoverlapping(slice.as_ptr(), m.data_mut(), total_bytes); }
-            let mut bgr = Mat::default();
-            opencv::imgproc::cvt_color(&m, &mut bgr, opencv::imgproc::COLOR_BGRA2BGR, 0, opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT).map_err(|e| e.to_string())?;
-            Ok(bgr)
-        }
-        fn save_mat(path: &Path, mat: &Mat) -> Result<(), String> {
-            let mut buf = Vector::<u8>::new();
-            opencv::imgcodecs::imencode(".png", mat, &mut buf, &Vector::<i32>::new()).map_err(|e| format!("imencode: {e}"))?;
-            std::fs::write(path, buf.to_vec()).map_err(|e| format!("write {}: {e}", path.display()))
-        }
-
-        // 1) 解锁态（unlocked = true），本局 OCR（dam）优先 + 关注星标。
-        let followed = vec!["Lush Blooms".to_string(), "Secured Grounds".to_string(), "Beachcombing".to_string(), "Landing ProbesFinalFight".to_string(), event_hud::HARVESTER_HELL_KEY.to_string()];
-        let bits_vec = schedule.active_bits("dam", now_ms);
-        let bits: &[u8] = if bits_vec.is_empty() { &[2u8, 6u8, 18u8] } else { bits_vec.as_slice() };
-        let layout_unlocked = event_hud::build_layout(&event_hud::HudInput {
-            map: Some("dam"),
-            seen_event: Some(("dam", "本局图例事件", bits)),
-            schedule: Some(&schedule),
-            now_ms,
-            followed: &followed,
-            unlocked: true,
-            map_zh: &map_zh,
-        });
-        let x1 = base_x + 28;
-        let y1 = base_y + 28;
-        ov.set_hud_position(x1, y1);
-        ov.set_hud_opacity(1.0);
-        ov.set_hud_unlocked(true);
-        ov.set_hud_hidden(false);
-        ov.render(&layout_unlocked.scene).map_err(|e| format!("render unlocked: {e}"))?;
-        pump_win(350);
-        let hud_w = layout_unlocked.width;
-        let hud_h = layout_unlocked.height;
-        save_mat(&out_dir.join("hud-unlocked.png"), &bgra_to_mat(&grab_composited(x1, y1, hud_w, hud_h)?, hud_w, hud_h)?)?;
-
-        // 2) 锁定态，高不透明度 100%（默认未开地图，按排期；ARCRADAR_HUD_MAP_FOR_SHOT 指定地图时显示本图进行中/即将开始）。
-        let shot_map: Option<String> = std::env::var("ARCRADAR_HUD_MAP_FOR_SHOT").ok().filter(|s| !s.is_empty());
-        let layout_100 = event_hud::build_layout(&event_hud::HudInput {
-            map: shot_map.as_deref(),
-            seen_event: None,
-            schedule: Some(&schedule),
-            now_ms,
-            followed: &followed,
-            unlocked: false,
-            map_zh: &map_zh,
-        });
-        ov.set_hud_unlocked(false);
-        ov.set_hud_opacity(1.0);
-        ov.render(&layout_100.scene).map_err(|e| format!("render 100: {e}"))?;
-        pump_win(250);
-        let hud_100_h = layout_100.height;
-        save_mat(&out_dir.join("hud-opacity-100.png"), &bgra_to_mat(&grab_composited(x1, y1, hud_w, hud_100_h)?, hud_w, hud_100_h)?)?;
-        let shot_100 = grab_composited(x1, y1, hud_w, hud_100_h)?;
-
-        // 3) 锁定态，低不透明度 30%。
-        ov.set_hud_opacity(0.3);
-        pump_win(250);
-        let shot_30 = grab_composited(x1, y1, hud_w, hud_100_h)?;
-        save_mat(&out_dir.join("hud-opacity-30.png"), &bgra_to_mat(&shot_30, hud_w, hud_100_h)?)?;
-
-        // 4) 隐藏对比：截同矩形纯背景 + 100% + 30% 并排合成对比图。
-        ov.set_hud_hidden(true);
-        pump_win(200);
-        draw_bg(&bg_resized)?;
-        pump_win(150);
-        let bg_only = bgra_to_mat(&grab_composited(x1, y1, hud_w, hud_100_h)?, hud_w, hud_100_h)?;
-        save_mat(&out_dir.join("hud-hidden.png"), &bgra_to_mat(&grab_composited(base_x, base_y, W, H)?, W, H)?)?;
-
-        let m100 = bgra_to_mat(&shot_100, hud_w, hud_100_h)?;
-        let m30 = bgra_to_mat(&shot_30, hud_w, hud_100_h)?;
-        let make_gap = || -> Result<Mat, String> {
-            let mut g = Mat::new_rows_cols(bg_only.rows() + 40, 18, opencv::core::CV_8UC3).map_err(|e| e.to_string())?;
-            for r in 0..g.rows() {
-                let row = g.ptr_mut(r).map_err(|e| e.to_string())?;
-                std::slice::from_raw_parts_mut(row, 18 * 3).fill(38);
-            }
-            Ok(g)
-        };
-        let label_bar = |mat: &Mat, text: &str| -> Result<Mat, String> {
-            let mut out = Mat::default();
-            opencv::core::copy_make_border(mat, &mut out, 34, 6, 6, 6, opencv::core::BORDER_CONSTANT, Scalar::new(30.0, 24.0, 20.0, 255.0)).map_err(|e| e.to_string())?;
-            opencv::imgproc::put_text(&mut out, text, Point::new(12, 23), opencv::imgproc::FONT_HERSHEY_SIMPLEX, 0.6, Scalar::new(235.0, 235.0, 235.0, 255.0), 1, opencv::imgproc::LINE_AA, false).map_err(|e| e.to_string())?;
-            Ok(out)
-        };
-        let joined: Vec<Mat> = vec![
-            label_bar(&bg_only, "Background (HUD hidden)")?,
-            make_gap()?,
-            label_bar(&m100, "Opacity 100%")?,
-            make_gap()?,
-            label_bar(&m30, "Opacity 30%")?,
-        ];
-        let mut refs = Vector::<Mat>::new();
-        for m in &joined { refs.push(m.clone()); }
-        let mut compare = Mat::default();
-        opencv::core::hconcat(&refs, &mut compare).map_err(|e| format!("hconcat: {e}"))?;
-        save_mat(&out_dir.join("hud-opacity-compare.png"), &compare)?;
-
-        // 5) 整屏：显示态（85%，未开地图按排期） vs 隐藏态对比。
-        let layout_shown = layout_100.clone();
-        ov.set_hud_position(base_x + W - layout_shown.width - 48, base_y + 40);
-        ov.set_hud_opacity(0.85);
-        ov.set_hud_unlocked(false);
-        ov.set_hud_hidden(false);
-        ov.render(&layout_shown.scene).map_err(|e| format!("render idle schedule: {e}"))?;
-        pump_win(300);
-        save_mat(&out_dir.join("hud-shown-on-background.png"), &bgra_to_mat(&grab_composited(base_x, base_y, W, H)?, W, H)?)?;
-
-        // 6) 排期不可用状态截图。
-        let unavailable = Schedule::unavailable(app::now());
-        let layout_unavail = event_hud::build_layout(&event_hud::HudInput {
-            map: Some("dam"),
-            seen_event: None,
-            schedule: Some(&unavailable),
-            now_ms,
-            followed: &followed,
-            unlocked: false,
-            map_zh: &map_zh,
-        });
-        ov.set_hud_position(base_x + 40, base_y + 40);
-        ov.set_hud_opacity(1.0);
-        ov.set_hud_hidden(false);
-        ov.render(&layout_unavail.scene).map_err(|e| format!("render unavailable: {e}"))?;
-        pump_win(300);
-        save_mat(
-            &out_dir.join("hud-schedule-unavailable.png"),
-            &bgra_to_mat(&grab_composited(base_x, base_y, W, H)?, W, H)?,
-        )?;
-
-        // 7) 关注星标：同一地图、同一排期下未关注 vs 已关注的并排对比。
-        let follow_map = shot_map.as_deref().unwrap_or("dam");
-        let followed_compare = vec!["Lush Blooms".to_string(), "Night Raid".to_string(), event_hud::HARVESTER_HELL_KEY.to_string()];
-        let layout_unfollowed = event_hud::build_layout(&event_hud::HudInput {
-            map: Some(follow_map),
-            seen_event: None,
-            schedule: Some(&schedule),
-            now_ms,
-            followed: &[],
-            unlocked: false,
-            map_zh: &map_zh,
-        });
-        let layout_followed = event_hud::build_layout(&event_hud::HudInput {
-            map: Some(follow_map),
-            seen_event: None,
-            schedule: Some(&schedule),
-            now_ms,
-            followed: &followed_compare,
-            unlocked: false,
-            map_zh: &map_zh,
-        });
-        ov.set_hud_position(base_x + 40, base_y + 40);
-        ov.set_hud_opacity(1.0);
-        ov.set_hud_unlocked(false);
-        ov.set_hud_hidden(false);
-        ov.render(&layout_unfollowed.scene).map_err(|e| format!("render unfollowed: {e}"))?;
-        pump_win(250);
-        let rect = |layout: &event_hud::HudLayout| (layout.width, layout.height);
-        let (fw, fh) = rect(&layout_unfollowed);
-        let shot_unfollowed = bgra_to_mat(&grab_composited(base_x + 40, base_y + 40, fw, fh)?, fw, fh)?;
-        save_mat(&out_dir.join("hud-unfollowed.png"), &shot_unfollowed)?;
-        ov.render(&layout_followed.scene).map_err(|e| format!("render followed: {e}"))?;
-        pump_win(250);
-        let shot_followed = bgra_to_mat(&grab_composited(base_x + 40, base_y + 40, fw, fh)?, fw, fh)?;
-        save_mat(&out_dir.join("hud-followed.png"), &shot_followed)?;
-        let mut gap_col = Mat::new_rows_cols(fh + 40, 18, opencv::core::CV_8UC3).map_err(|e| e.to_string())?;
-        for r in 0..gap_col.rows() {
-            let row = gap_col.ptr_mut(r).map_err(|e| e.to_string())?;
-            std::slice::from_raw_parts_mut(row, 18 * 3).fill(38);
-        }
-        let follow_pair = vec![
-            label_bar(&shot_unfollowed, "Not followed")?,
-            gap_col,
-            label_bar(&shot_followed, "Followed (star + highlight)")?,
-        ];
-        let mut follow_refs = Vector::<Mat>::new();
-        for m in &follow_pair { follow_refs.push(m.clone()); }
-        let mut follow_compare = Mat::default();
-        opencv::core::hconcat(&follow_refs, &mut follow_compare).map_err(|e| format!("hconcat follow: {e}"))?;
-        save_mat(&out_dir.join("hud-follow-compare.png"), &follow_compare)?;
-
-        drop(ov);
-        let _ = ShowWindow(hwnd_bg, SW_HIDE);
-        let _ = DestroyWindow(hwnd_bg);
-        pump_win(100);
-        println!("event-hud screenshots written to {}", out_dir.display());
-    }
-    Ok(())
+/// 通用的 D2D 离屏渲染辅助：在隐藏窗口（DirectComposition 表面）上用真实 `Overlay` 的 D2D 管线把 `Scene`
+/// 画进离屏纹理并读回预乘 BGRA 像素，绝不弹出可见游戏窗、不读取桌面其它窗口像素。
+fn render_scene_bgra(device: &windows::Win32::Graphics::Direct3D11::ID3D11Device, scene: &overlay::Scene, w: i32, h: i32) -> Result<Vec<u8>, String> {
+    let rect = windows::Win32::Foundation::RECT { left: 0, top: 0, right: w.max(1), bottom: h.max(1) };
+    let mut ov = Overlay::create(device, rect).map_err(|e| format!("create offscreen overlay: {e}"))?;
+    ov.hide();
+    ov.align_offscreen_origin(w, h);
+    ov.render_to_pixels(scene, w, h)
 }
 
-/// `--ui-preview-shot <dir>`：离线 UI 证据截图（不显示窗口、不读取桌面其它窗口像素）：
-/// 用真实 `Overlay` 的 Direct2D 设备离屏绘制场景到像素缓冲，再按不透明度 alpha 合成到地图截图上。
-fn run_ui_preview_shot(args: &Args) -> Result<(), String> {
-    use arcradar_core::config::Config;
-    use arcradar_core::engine::{Engine, Frame};
-    use arcradar_core::events::Schedule;
-    use arcradar_core::layout::Rect;
-    use arcradar_core::lock::Similarity;
-    use arcradar_core::panels::Legend;
-    use opencv::core::{Mat, Scalar, Vector};
-    use opencv::prelude::*;
-
-    let out_dir = PathBuf::from(args.ui_preview_shot.as_deref().unwrap_or(".scratch/ui-preview"));
-    std::fs::create_dir_all(&out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
-
-    // 1) 托盘图标像素 dump：Idle / Locked / Degraded × 16 / 32。
-    let tints = [
-        ("idle", (0x9A, 0xA0, 0xA6)),
-        ("locked", (0x3D, 0xD6, 0x7A)),
-        ("degraded", (0xFF, 0xB0, 0x2E)),
-    ];
-    for (name, rgb) in tints {
-        for size in [16usize, 32] {
-            let rgba = shell::tray_icon_rgba(size, rgb);
-            std::fs::write(out_dir.join(format!("tray-{name}-{size}.raw")), rgba)
-                .map_err(|e| format!("write raw: {e}"))?;
+/// 把预乘 BGRA 缓冲按 `(x, y)` alpha 合成到 OpenCV BGR 画布上（裁剪在画布内）。
+fn composite_bgra(dst: &mut Mat, bgra: &[u8], w: i32, h: i32, x: i32, y: i32) {
+    for row in 0..h {
+        let dy = y + row;
+        if dy < 0 || dy >= dst.rows() {
+            continue;
+        }
+        let ptr = dst.ptr_mut(dy).unwrap();
+        let dst_w = dst.cols();
+        let row_slice = unsafe { std::slice::from_raw_parts_mut(ptr, (dst_w * 3) as usize) };
+        let src_row = &bgra[(row * w * 4) as usize..((row + 1) * w * 4) as usize];
+        for col in 0..w {
+            let dx = x + col;
+            if dx < 0 || dx >= dst_w {
+                continue;
+            }
+            let px = &src_row[(col * 4) as usize..(col * 4 + 4) as usize];
+            let a = px[3] as f64 / 255.0;
+            if a <= 0.001 {
+                continue;
+            }
+            let inv = 1.0 - a;
+            let o = (dx * 3) as usize;
+            for c in 0..3 {
+                row_slice[o + c] = (px[c] as f64 + row_slice[o + c] as f64 * inv).clamp(0.0, 255.0).round() as u8;
+            }
         }
     }
+}
 
-    let pack_dir = data_dir(args.data.as_deref());
-    let (pack, _) = arcradar_core::data::Pack::open(&pack_dir).map_err(|e| format!("Pack::open: {e}"))?;
+fn save_png(path: &Path, mat: &Mat) -> Result<(), String> {
+    let mut buf = Vector::<u8>::new();
+    opencv::imgcodecs::imencode(".png", mat, &mut buf, &Vector::<i32>::new()).map_err(|e| format!("imencode: {e}"))?;
+    std::fs::write(path, buf.to_vec()).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+fn decode_image(path: &Path) -> Result<Mat, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let m = opencv::imgcodecs::imdecode(&Vector::<u8>::from_slice(&bytes), opencv::imgcodecs::IMREAD_COLOR)
+        .map_err(|e| format!("decode {}: {e}", path.display()))?;
+    if m.empty() {
+        return Err(format!("empty image {}", path.display()));
+    }
+    Ok(m)
+}
+
+/// 把底图里的个人隐私标识（右下角 `openid[...]` 那一行，实测 y 为底边上方 66..28px）整行涂黑，
+/// 不碰同一底边更高的图标列与左侧 ESC 操作栏，确保输出图绝不含 openid。
+fn redact_openid(mat: &mut Mat) {
+    let (w, h) = (mat.cols(), mat.rows());
+    let scale = (h as f64 / 1080.0).max(1.0);
+    let y0 = (h as f64 - 68.0 * scale).round().max(0.0) as i32;
+    let x0 = (w as f64 * 0.66).round() as i32;
+    let rect = opencv::core::Rect::new(x0, y0, w - x0, (h - y0).max(1));
+    let _ = opencv::imgproc::rectangle(mat, rect, Scalar::new(14.0, 14.0, 18.0, 0.0), -1, opencv::imgproc::LINE_8, 0);
+}
+
+/// 在 3440 底图上无缝去除烘焙在顶部的旧工具栏：实测旧工具条文字行位于 y 80..140（顶部边框细线 y≈79、底边细线 y≈140，
+/// 横跨 x 735..2635），用其上方 y 52..64 与下方 y 148..160 的干净底图逐列纵向线性插值还原底色与地图顶边框。
+fn clean_baked_overlays(mat: &mut Mat) {
+    let (w, h) = (mat.cols(), mat.rows());
+    if w != 3440 || h != 1440 {
+        return;
+    }
+    let src = mat.clone();
+    unsafe {
+        // 旧工具栏自身边框实测位于 y=80..81 与 y=138..139，文字 y=84..134；y=140..148 是原生地图顶框线，必须保留。
+        for y in 77..140 {
+            let t = (y as f32 - 76.0) / (141.0 - 76.0);
+            let dp = mat.ptr_mut(y).unwrap() as *mut u8;
+            for x in 776..2666 {
+                let p_top = src.ptr(76).unwrap() as *const u8;
+                let p_bot = src.ptr(141).unwrap() as *const u8;
+                let o = (x * 3) as usize;
+                for c in 0..3 {
+                    let v = *p_top.add(o + c) as f32 * (1.0 - t) + *p_bot.add(o + c) as f32 * t;
+                    *dp.add(o + c) = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        // 右下角截图时旧独立活动悬浮窗残留（实测文字 x 2440..2790, y 1100..1289）：
+        // 用上方 y=1094 与下方 y=1290 的同列干净深蓝面板底色纵向插值抹除，避免新旧两张排期卡同框。
+        for y in 1098..1290 {
+            let t = (y as f32 - 1094.0) / (1290.0 - 1094.0);
+            let dp = mat.ptr_mut(y).unwrap() as *mut u8;
+            for x in 2428..2805 {
+                let p_top = src.ptr(1094).unwrap() as *const u8;
+                let p_bot = src.ptr(1290).unwrap() as *const u8;
+                let o = (x * 3) as usize;
+                for c in 0..3 {
+                    let v = *p_top.add(o + c) as f32 * (1.0 - t) + *p_bot.add(o + c) as f32 * t;
+                    *dp.add(o + c) = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+}
+
+struct PreviewScene {
+    lay: arcradar_core::layout::Layout,
+    transform: arcradar_core::lock::Similarity,
+    geo: arcradar_core::geo::Geo,
+    panels: arcradar_core::panels::Panels,
+    layer: u32,
+    map_zh: String,
+    set: std::sync::Arc<arcradar_core::markers::MarkerSet>,
+    clean: Mat,
+}
+
+/// 对底图跑真实引擎锁定几何（与 `--analyze` 同一套 `Engine` 逻辑），保证点位来自真实投影而不是编造坐标。
+fn build_preview_scene(
+    pack: &std::sync::Arc<arcradar_core::data::Pack>,
+    clean_frame: &Mat,
+    original_for_gate: &Mat,
+    map_id: &str,
+    preferred_layer: u32,
+) -> Result<PreviewScene, String> {
+    use arcradar_core::engine::{Engine, Frame, SelfCapture};
+    use arcradar_core::layout::{Layout, Mode};
+
+    // 注意：对 3440 的 `clean_frame` 做旧工具栏遮盖会略微改变顶部边距梯度，因此引擎锁定一律用未涂盖的 `original_for_gate`
+    //（除了 openid 涂黑不影响门控/图例，原图可被引擎正常锁定），拿到真实 transform/geo/panels/lay 后再叠加到干净底图上。
+    let mut engine = Engine::new(pack.clone());
+    let _ = engine.prewarm(&pack.ref_keys());
+    let mut out = Frame::default();
+    let mut locked_streak = 0usize;
+    for i in 0..(pack.ref_keys().len() * 4 + 80) {
+        out = engine.step(original_for_gate, i as f64 * 0.25, &SelfCapture::default()).map_err(|e| format!("engine: {e}"))?;
+        if engine.is_locked() && engine.key().is_some_and(|k| k.starts_with(&format!("{map_id}_{preferred_layer}_"))) {
+            locked_streak += 1;
+            if locked_streak >= 6 {
+                break;
+            }
+        } else {
+            locked_streak = 0;
+        }
+    }
+    let key = engine.key().map(str::to_string).or_else(|| out.key.clone()).ok_or_else(|| format!("engine failed to lock {map_id} screenshot: {:?}", out.note))?;
+    println!("preview scene locked: {key} (inliers {})", out.match_.map(|m| m.inliers).unwrap_or(0));
+    let (m_map, layer) = key_parts_of(&key).unwrap_or((map_id.to_string(), preferred_layer));
+    let lay = engine.layout().unwrap_or_else(|| Layout::new(Mode::Center, clean_frame.cols(), clean_frame.rows()));
+    let transform = engine.transform().ok_or("locked transform missing")?;
+    let geo = engine.geo().ok_or("locked geo missing")?;
+    let panels = out.panels.clone().unwrap_or(arcradar_core::panels::Panels { legend: None, task: None, window: lay.map_view() });
+    let set = app::load_cn_markers(pack, &m_map)?;
+    let map_zh = pack.manifest.maps.get(&m_map).map(|d| d.zh.clone()).unwrap_or_else(|| m_map.clone());
+    Ok(PreviewScene {
+        lay,
+        transform,
+        geo,
+        panels,
+        layer,
+        map_zh,
+        set: std::sync::Arc::new(set),
+        clean: clean_frame.clone(),
+    })
+}
+
+fn key_parts_of(key: &str) -> Option<(String, u32)> {
+    let (head, _) = key.rsplit_once('_')?;
+    let (map, layer) = head.rsplit_once('_')?;
+    Some((map.to_string(), layer.parse().ok()?))
+}
+
+/// `--ui-preview-shot <out_dir>`：离线实渲第二轮 UI「地图底图（涂黑 openid、3440 去旧顶栏）+ 真实点位叠加
+///（撤离/暗门默认关闭 + 活动专属细琥珀环星角标）+ 顶部窄薄一行工具条 + 类型悬停小下拉 + 右下角常驻活动排期卡片」。
+/// 把窗口坐标（相对目标输出左上角 `rect.x0/y0`）的 `Scene` 平移为窗口局部 `(0..w, 0..h)` 坐标，
+/// 供离屏 D2D 目标（`(0,0)` 为原点）渲染该独立窗口的内容——与真实多窗口叠加的 z 序与遮挡完全一致。
+fn shift_scene_to_local(scene: &overlay::Scene, dx: f32, dy: f32) -> overlay::Scene {
+    let mut out = scene.clone();
+    for p in out.panels.iter_mut().chain(out.over_panels.iter_mut()) {
+        p.x0 += dx; p.x1 += dx; p.y0 += dy; p.y1 += dy;
+    }
+    for s in out.strokes.iter_mut() {
+        s.x0 += dx; s.x1 += dx; s.y0 += dy; s.y1 += dy;
+    }
+    for t in out.texts.iter_mut().chain(out.over_texts.iter_mut()) {
+        t.x += dx; t.y += dy;
+    }
+    for sp in out.sprites.iter_mut() {
+        sp.x += dx; sp.y += dy;
+    }
+    out
+}
+
+fn run_ui_preview_shot(args: &Args) -> Result<(), String> {
+    use arcradar_core::config::Config;
+    use arcradar_core::events::Schedule;
+
+    let out_dir = PathBuf::from(args.ui_preview_shot.as_deref().unwrap_or(".scratch/ui-round2-shots"));
+    std::fs::create_dir_all(&out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
+
+    let data_path = args
+        .data
+        .clone()
+        .or_else(|| std::env::var("ARCRADAR_DATA_DIR").ok())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir(args.data.as_deref()));
+    let (pack, _) = arcradar_core::data::Pack::open(&data_path).map_err(|e| format!("Pack::open {}: {e}", data_path.display()))?;
     let pack = std::sync::Arc::new(pack);
-    let map_zh_of = |m: &str| pack.manifest.maps.get(m).map(|d| d.zh.clone()).unwrap_or_else(|| m.to_string());
 
-    let now_ms = (app::now() * 1000.0) as i64;
-    let body = serde_json::json!({
-        "code": 0,
-        "data": {
-            "serverTime": now_ms,
-            "voteCounting": false,
+    let shots_dir = std::env::var("ARCRADAR_SCREENSHOTS_DIR").unwrap_or_else(|_| "screenshots".into());
+    let bg_1920_path = Path::new(&shots_dir).join("raid_blue-gate_L1_plain_01.png");
+    let bg_3440_path = Path::new(&shots_dir).join("异常截图2.png");
+
+    let raw_1920 = decode_image(&bg_1920_path)?;
+    let mut gate_1920 = raw_1920.clone();
+    redact_openid(&mut gate_1920);
+    let mut clean_1920 = raw_1920.clone();
+    redact_openid(&mut clean_1920);
+    let scene_1920 = build_preview_scene(&pack, &clean_1920, &gate_1920, "blue-gate", 1)?;
+
+    let raw_3440 = decode_image(&bg_3440_path)?;
+    let mut gate_3440 = raw_3440.clone();
+    redact_openid(&mut gate_3440);
+    let mut clean_3440 = raw_3440.clone();
+    redact_openid(&mut clean_3440);
+    clean_baked_overlays(&mut clean_3440);
+    let scene_3440 = build_preview_scene(&pack, &clean_3440, &gate_3440, "blue-gate", 1)?;
+
+    // 模拟当前蓝门正进行「寒潮」（地图专属活动）+「收割者」：寒潮带非 manual 真实时间窗，驱动专属点自动叠加与琥珀外环星标。
+    let now_ms: i64 = 1_800_000_000_000;
+    let sched_body = serde_json::json!({
+        "code": 0, "data": {
+            "serverTime": now_ms, "voteCounting": false,
             "ongoing": [
-                {"mapId":"TheBlueGate","eventName":"绝境女王","eventNameEn":"Harvester","startTime": now_ms - 60_000, "endTime": now_ms + 2_913_000},
-                {"mapId":"TheBlueGate","eventName":"寒潮","eventNameEn":"Cold Snap","startTime": now_ms - 120_000, "endTime": now_ms + 1_620_000}
+                {"mapId":"TheBlueGate","eventName":"寒潮","eventNameEn":"Cold Snap","startTime": now_ms - 600_000, "endTime": now_ms + 1_620_000},
+                {"mapId":"TheBlueGate","eventName":"收割者","eventNameEn":"Harvester","startTime": now_ms - 120_000, "endTime": now_ms + 4_620_000}
             ],
             "upcoming": [
-                {"mapId":"TheBlueGate","eventName":"深度探测","eventNameEn":"Landing ProbesFinalFight","startTime": now_ms + 2_913_000, "endTime": now_ms + 5_000_000},
-                {"mapId":"TheBlueGate","eventName":"“族母”","eventNameEn":"Matriarch","startTime": now_ms + 5_850_000, "endTime": now_ms + 9_000_000}
+                {"mapId":"TheBlueGate","eventName":"深度探测","eventNameEn":"Landing ProbesFinalFight","startTime": now_ms + 2_913_000, "endTime": now_ms + 4_713_000},
+                {"mapId":"TheBlueGate","eventName":"“族母”","eventNameEn":"Matriarch","startTime": now_ms + 5_850_000, "endTime": now_ms + 7_650_000},
+                {"mapId":"TheBlueGate","eventName":"安保协议","eventNameEn":"Secured Grounds","startTime": now_ms + 6_900_000, "endTime": now_ms + 8_700_000}
             ]
         }
-    })
-    .to_string();
-    let schedule = Schedule::parse(&body, app::now()).map_err(|e| format!("schedule: {e}"))?;
-    let followed = vec![event_hud::HARVESTER_HELL_KEY.to_string()];
+    }).to_string();
+    let schedule = Schedule::parse(&sched_body, app::now()).map_err(|e| format!("schedule parse: {e}"))?;
 
     let device = capture::create_device().map_err(|e| format!("D3D11 device: {e}"))?.0;
 
-    fn save_bgr(path: &Path, mat: &Mat) -> Result<(), String> {
-        let mut buf = Vector::<u8>::new();
-        opencv::imgcodecs::imencode(".png", mat, &mut buf, &Vector::<i32>::new()).map_err(|e| format!("imencode: {e}"))?;
-        std::fs::write(path, buf.to_vec()).map_err(|e| format!("write {}: {e}", path.display()))
+    struct Comp {
+        map_out: render::SceneOutput,
+        bar: render::Toolbar,
+        list: Option<render::Dropdown>,
+        card: render::Dropdown,
+        enabled_ui: Vec<bool>,
+        explicit_ui: Vec<bool>,
+        special_row_count: usize,
+        auto_kind_count: usize,
     }
 
-    fn decode_file(p: &str) -> Result<Mat, String> {
-        let bytes = std::fs::read(p).map_err(|e| format!("read {p}: {e}"))?;
-        opencv::imgcodecs::imdecode(&Vector::<u8>::from_slice(&bytes), opencv::imgcodecs::IMREAD_COLOR).map_err(|e| format!("decode {p}: {e}"))
-    }
-
-    /// 把 BGRA（预乘 alpha）覆盖到 BGR 底图的 `(x, y)` 位置，`opacity` 为窗口级不透明度。
-    fn composite_bgra(dst: &mut Mat, bgra: &[u8], w: i32, h: i32, x: i32, y: i32, opacity: f64) {
-        for row in 0..h {
-            let dy = y + row;
-            if dy < 0 || dy >= dst.rows() {
-                continue;
-            }
-            let ptr = dst.ptr_mut(dy).unwrap();
-            let row_slice = unsafe { std::slice::from_raw_parts_mut(ptr, (dst.cols() * 3) as usize) };
-            let src_row = &bgra[(row * w * 4) as usize..((row + 1) * w * 4) as usize];
-            for col in 0..w {
-                let dx = x + col;
-                if dx < 0 || dx >= dst.cols() {
-                    continue;
-                }
-                let px = &src_row[(col * 4) as usize..(col * 4 + 4) as usize];
-                let a = (px[3] as f64 / 255.0) * opacity;
-                if a <= 0.0 {
-                    continue;
-                }
-                let inv = 1.0 - a;
-                let o = (dx * 3) as usize;
-                for c in 0..3 {
-                    let src_c = px[c] as f64 * opacity;
-                    row_slice[o + c] = (src_c + row_slice[o + c] as f64 * inv).clamp(0.0, 255.0) as u8;
-                }
+    let make_comp = |ps: &PreviewScene, category_open: Option<render::Category>| -> Comp {
+        let cfg = Config::default();
+        let ke = arcradar_core::markers::kind_events(&ps.set, &pack.kinds, ps.layer);
+        let active_bits = schedule.active_bits("blue-gate", now_ms);
+        let manual_off = std::collections::HashSet::new();
+        // 与 `app.rs` 相同：配置默认种类 ∪ 会话活动专属自动叠加种类。
+        let (mut enabled_ui, explicit_ui) = cfg.kinds_with(&pack.kinds, &std::collections::BTreeMap::new());
+        let auto = arcradar_core::markers::auto_event_kinds("blue-gate", &pack.kinds, &ke, Some(&schedule), now_ms, &active_bits, true, &manual_off);
+        for (i, a) in auto.iter().enumerate() {
+            if *a {
+                enabled_ui[i] = true;
             }
         }
-    }
-    let render_overlay_scene = |scene: &overlay::Scene, w: i32, h: i32| -> Result<Vec<u8>, String> {
-        let rect = windows::Win32::Foundation::RECT { left: 0, top: 0, right: w, bottom: h };
-        let mut ov = Overlay::create(&device, rect).map_err(|e| e.to_string())?;
-        ov.render_to_pixels(scene, w, h)
+        let auto_kind_count = auto.iter().filter(|&&v| v).count();
+        let special_row_count = ps.set.rows.iter().filter(|r| {
+            let k = pack.kinds.get(r.kind).unwrap();
+            render::is_event_special_row("blue-gate", &active_bits, r, k)
+        }).count();
+        let map_out = render::build_with_options(
+            &render::SceneInput {
+                lay: &ps.lay,
+                panels: &ps.panels,
+                transform: &ps.transform,
+                geo: &ps.geo,
+                map: "blue-gate",
+                layer: ps.layer,
+                set: Some(&ps.set),
+                kinds: &pack.kinds,
+                enabled: &enabled_ui,
+                explicit: &explicit_ui,
+                active_bits: &active_bits,
+                config: &cfg,
+                show_markers: true,
+                mouse: None,
+            },
+            Some(&ke),
+            Some(&schedule),
+            now_ms,
+            true,
+            &manual_off,
+        );
+        let bar = render::toolbar(&render::ToolbarInput {
+            lay: &ps.lay,
+            map_zh: &ps.map_zh,
+            recognition: None,
+            kinds: &pack.kinds,
+            enabled: &enabled_ui,
+            categories: render::category_counts(&pack.kinds, &enabled_ui),
+            preset: "默认",
+            category_open,
+            right_limit: render::safe_right_limit(&ps.lay, ps.panels.legend.map(|l| l.left)),
+        });
+        let list = category_open.map(|c| {
+            // 悬停入口胶囊的下边缘略向上对齐其中心 x（子列表挂在对应入口下方）。
+            let left_x = bar.entry_rect(c).map(|r| r.x0).unwrap_or(bar.bar_rect.x0);
+            let row_counts = render::kind_row_counts(&ps.set, &pack.kinds, ps.layer, &active_bits);
+            render::kind_list(&render::KindListInput {
+                lay: &ps.lay,
+                category: c,
+                kinds: &pack.kinds,
+                enabled: &enabled_ui,
+                counts: Some(&row_counts),
+                events: Some(&ke),
+                left_x,
+                anchor_y1: bar.bar_rect.y1,
+                right_limit: render::safe_right_limit(&ps.lay, ps.panels.legend.map(|l| l.left)),
+                bottom_limit: render::bottom_limit(&ps.lay),
+            })
+        });
+        let data = event_hud::activity_card_data(Some("blue-gate"), None, Some(&schedule), now_ms, &["Cold Snap".to_string(), "Matriarch".to_string()]);
+        let card = render::activity_card(&render::ActivityCardInput {
+            lay: &ps.lay,
+            map_zh: &ps.map_zh,
+            data: &data,
+            legend: ps.panels.legend,
+            window: ps.panels.window,
+        });
+        Comp { map_out, bar, list, card, enabled_ui, explicit_ui, special_row_count, auto_kind_count }
     };
 
-    // —— A. 单窗截图：100% 锁定、30% 锁定、100% 解锁 ——
-    let shots_dir = std::env::var("ARCRADAR_SCREENSHOTS_DIR").unwrap_or_else(|_| "screenshots".into());
-    {
-        let bg_src = decode_file(&std::path::Path::new(&shots_dir).join("raid_blue-gate_L1_plain_01.png").to_string_lossy())?;
-        for (file, unlocked, opacity) in [
-            ("hud-locked-100.png", false, 1.0f64),
-            ("hud-locked-30.png", false, 0.3f64),
-            ("hud-unlocked-100.png", true, 1.0f64),
-        ] {
-            let layout = event_hud::build_layout(&event_hud::HudInput {
-                map: Some("blue-gate"), seen_event: None, schedule: Some(&schedule), now_ms,
-                followed: &followed, unlocked, map_zh: &map_zh_of,
-            });
-            let (hw, hh) = (layout.width, layout.height);
-            let hud_px = render_overlay_scene(&layout.scene, hw, hh)?;
-            let crop = opencv::core::Rect::new(60, 80, hw + 16, hh + 16);
-            let mut sub = Mat::roi(&bg_src, crop).map_err(|e| e.to_string())?.try_clone().map_err(|e| e.to_string())?;
-            composite_bgra(&mut sub, &hud_px, hw, hh, 8, 8, opacity);
-            save_bgr(&out_dir.join(file), &sub)?;
+    let paint_comp = |base: &Mat, comp: &Comp, annotate_card: bool| -> Result<Mat, String> {
+        let (w, h) = (base.cols(), base.rows());
+        let mut img = base.clone();
+        // 第 1 层：点位全屏叠加层（原点 (0,0)）。
+        let m_px = render_scene_bgra(&device, &comp.map_out.scene, w, h)?;
+        composite_bgra(&mut img, &m_px, w, h, 0, 0);
+        // 第 2 层：顶部窄薄工具条窗口（原点为 bar.rect 左上角）。
+        let br = comp.bar.rect;
+        let b_local = shift_scene_to_local(&comp.bar.scene, -(br.x0 as f32), -(br.y0 as f32));
+        let b_px = render_scene_bgra(&device, &b_local, br.width().max(1), br.height().max(1))?;
+        composite_bgra(&mut img, &b_px, br.width().max(1), br.height().max(1), br.x0, br.y0);
+        // 第 3 层：类型悬停小下拉窗口（压在点位与工具条之上，与真实 `kind_list` Overlay 窗口一致）。
+        if let Some(l) = comp.list.as_ref() {
+            let lr = l.rect;
+            let l_local = shift_scene_to_local(&l.scene, -(lr.x0 as f32), -(lr.y0 as f32));
+            let l_px = render_scene_bgra(&device, &l_local, lr.width().max(1), lr.height().max(1))?;
+            composite_bgra(&mut img, &l_px, lr.width().max(1), lr.height().max(1), lr.x0, lr.y0);
+        }
+        // 第 4 层：右下角活动排期卡片窗口。
+        let cr = comp.card.rect;
+        let c_local = shift_scene_to_local(&comp.card.scene, -(cr.x0 as f32), -(cr.y0 as f32));
+        let c_px = render_scene_bgra(&device, &c_local, cr.width().max(1), cr.height().max(1))?;
+        composite_bgra(&mut img, &c_px, cr.width().max(1), cr.height().max(1), cr.x0, cr.y0);
+        redact_openid(&mut img);
+        if annotate_card {
+            // 细琥珀外框标出右下角活动排期卡片边界（外扩 4px，不遮卡片内部），方便核对它与原生图例、底部 ESC 栏的间距。
+            let r = comp.card.rect;
+            let _ = opencv::imgproc::rectangle(&mut img, opencv::core::Rect::new(r.x0 - 4, r.y0 - 4, r.width() + 8, r.height() + 8), Scalar::new(23.0, 196.0, 249.0, 0.0), 1, opencv::imgproc::LINE_8, 0);
+        }
+        Ok(img)
+    };
+
+    // 01：默认窄薄一行工具条 + 右下活动卡片 + 点位（extraction/hatch 关闭且 Tile sprite 数为 0）
+    let comp_default = make_comp(&scene_1920, None);
+    let tile_count = comp_default.map_out.scene.sprites.iter().filter(|s| s.shape == badge::Shape::Tile).count();
+    let star_count = comp_default.map_out.scene.sprites.iter().filter(|s| s.shape == badge::Shape::Star).count();
+    let ext_on = comp_default.enabled_ui[pack.kinds.id_of("locations", "extraction").unwrap() as usize];
+    let hatch_on = comp_default.enabled_ui[pack.kinds.id_of("locations", "hatch").unwrap() as usize];
+    let ext_explicit = comp_default.explicit_ui[pack.kinds.id_of("locations", "extraction").unwrap() as usize];
+    let hatch_explicit = comp_default.explicit_ui[pack.kinds.id_of("locations", "hatch").unwrap() as usize];
+    println!(
+        "EVIDENCE 1920 default: extraction explicit={ext_explicit} ui={ext_on}, hatch explicit={hatch_explicit} ui={hatch_on}, Tile sprites={tile_count} (all sprites={}, Star corner badges={star_count}, special_rows_on_map={}, auto_kinds_on={})",
+        comp_default.map_out.scene.sprites.len(), comp_default.special_row_count, comp_default.auto_kind_count,
+    );
+    let legend_mask_1920 = scene_1920.panels.legend.map(|l| l.mask(&scene_1920.panels.window, arcradar_core::layout::ref_px(arcradar_core::panels::LEGEND_PAD_Y, scene_1920.lay.scale)));
+    let legend_bottom_1920 = scene_1920.panels.legend.map(|l| l.bottom);
+    println!(
+        "RECT 1920 bar={:?} (w={}, h={}, legend_left={:?}, legend_bottom={:?}, legend_mask={:?}); card={:?} (w={}, h={}, bottom_limit={}, keepout={:?}); gate TITLE={:?}, ICON={:?}",
+        comp_default.bar.bar_rect, comp_default.bar.bar_rect.width(), comp_default.bar.bar_rect.height(),
+        scene_1920.panels.legend.map(|l| l.left), legend_bottom_1920, legend_mask_1920,
+        comp_default.card.rect, comp_default.card.rect.width(), comp_default.card.rect.height(),
+        render::bottom_limit(&scene_1920.lay), arcradar_core::panels::keepout(&scene_1920.lay),
+        scene_1920.lay.rect(arcradar_core::gate::TITLE_RECT),
+        scene_1920.lay.rect([arcradar_core::gate::ICON_X0, arcradar_core::gate::ICON_Y0, arcradar_core::gate::ICON_X1, arcradar_core::gate::ICON_Y1]),
+    );
+    let shot1 = paint_comp(&scene_1920.clean, &comp_default, false)?;
+    save_png(&out_dir.join("01-toolbar-and-bottomright-schedule.png"), &shot1)?;
+    // 附赠一张纯点位特写放大图（单独文件，不贴进 01 全屏图），证明撤离/暗门白色方块为 0、活动专属细环+星角标清晰。
+    let map_w = scene_1920.lay.map_view().width();
+    let inset_w = (map_w as f64 * 0.42) as i32;
+    let inset_h = (inset_w as f64 * 0.68) as i32;
+    let sx0 = scene_1920.lay.map_view().x0 + map_w / 2 - inset_w / 3;
+    let sy0 = scene_1920.lay.map_view().y0 + 150;
+    if let Ok(sub) = shot1.roi(opencv::core::Rect::new(sx0, sy0, inset_w, inset_h)) {
+        let mut z = Mat::default();
+        if opencv::imgproc::resize(&sub, &mut z, opencv::core::Size::new(inset_w * 2, inset_h * 2), 0.0, 0.0, opencv::imgproc::INTER_NEAREST).is_ok() {
+            save_png(&out_dir.join("01b-marker-slim-ring-star-zoom.png"), &z)?;
         }
     }
 
-    // —— B. 两张合成预览图（先涂黑原图右下角 openid 区域） ——
-    struct CaseSpec<'a> {
-        bg_path: &'a str,
-        expected_w: i32,
-        expected_h: i32,
-        out_name: &'static str,
-        legend_fallback: Legend,
-        seen: Option<&'static str>,
+    // 02：鼠标悬停「容器▾」弹出类型小下拉 + 右下角卡片仍在（纯全屏合成，无贴图遮挡）
+    let comp_drop = make_comp(&scene_1920, Some(render::Category::Containers));
+    if let Some(l) = comp_drop.list.as_ref() {
+        println!("RECT 1920 dropdown: {:?} (w={}, h={}, right_limit={})", l.rect, l.rect.width(), l.rect.height(), render::safe_right_limit(&scene_1920.lay, scene_1920.panels.legend.map(|l| l.left)));
     }
-    let bg_3440 = std::path::Path::new(&shots_dir).join("异常截图2.png").to_string_lossy().into_owned();
-    let bg_1920 = std::path::Path::new(&shots_dir).join("raid_blue-gate_L1_plain_01.png").to_string_lossy().into_owned();
-    let cases = [
-        CaseSpec {
-            bg_path: &bg_3440,
-            expected_w: 3440,
-            expected_h: 1440,
-            out_name: "hud-on-real-map-v010.png",
-            legend_fallback: Legend { top: 237, bottom: 845, pitch: 21.5, rows: 13, left: 2440 },
-            seen: Some("寒潮"),
-        },
-        CaseSpec {
-            bg_path: &bg_1920,
-            expected_w: 1920,
-            expected_h: 1080,
-            out_name: "toolbar-new-1920.png",
-            legend_fallback: Legend { top: 222, bottom: 609, pitch: 21.333, rows: 12, left: 1500 },
-            seen: Some("寒潮"),
-        },
-    ];
-    for case in &cases {
-        let frame = decode_file(case.bg_path)?;
-        assert_eq!((frame.cols(), frame.rows()), (case.expected_w, case.expected_h));
-        let mut clean = frame.clone();
-        // openid 区域（两张截图底部右侧都有 openid）一律用深色矩形完全涂黑。
-        let dark = Scalar::new(14.0, 14.0, 16.0, 0.0);
-        let mask_x0 = if case.expected_w == 3440 { 2050 } else { 1550 };
-        let mask_y0 = if case.expected_w == 3440 { 1300 } else { 1030 };
-        opencv::imgproc::rectangle(
-            &mut clean,
-            opencv::core::Rect::new(mask_x0, mask_y0, case.expected_w - mask_x0, case.expected_h - mask_y0),
-            dark, -1, opencv::imgproc::LINE_8, 0,
-        ).map_err(|e| e.to_string())?;
-        if case.expected_w == 3440 {
-            // 异常截图2.png 截屏时烘焙了旧版 event_panel（x=2508..2936, y=1130..1285）；
-            // 该区域在游戏原生右侧图例下方的纯深色背景带上，用紧邻上方原生背景色恢复干净底图，
-            // 确保预览图只呈现新程序绘制的悬浮窗而不混入旧版黑框残影。
-        }
-        if case.expected_w == 3440 {
-            let sample = unsafe { *clean.ptr(1100).unwrap().add(2700 * 3) } as f64;
-            let sample1 = unsafe { *clean.ptr(1100).unwrap().add(2700 * 3 + 1) } as f64;
-            let sample2 = unsafe { *clean.ptr(1100).unwrap().add(2700 * 3 + 2) } as f64;
-            let bg_col = Scalar::new(sample, sample1, sample2, 0.0);
-            opencv::imgproc::rectangle(
-                &mut clean,
-                opencv::core::Rect::new(2505, 1122, 435, 175),
-                bg_col, -1, opencv::imgproc::LINE_8, 0,
-            ).map_err(|e| e.to_string())?;
-            save_bgr(&out_dir.join("blue-gate-3440-redacted.png"), &clean)?;
-        }
+    let shot2 = paint_comp(&scene_1920.clean, &comp_drop, false)?;
+    save_png(&out_dir.join("02-type-hover-dropdown.png"), &shot2)?;
 
-        let mut engine = Engine::new(pack.clone());
-        let _ = engine.prewarm(&pack.ref_keys());
-        let mut out = Frame::default();
-        for i in 0..pack.ref_keys().len() + 1 {
-            out = engine.step(&clean, i as f64, &arcradar_core::engine::SelfCapture::default()).map_err(|e| e.to_string())?;
-            if out.key.is_some() || out.note.as_deref().is_some_and(|n| n.starts_with("no reference")) {
-                break;
-            }
+    // 03：3440×1440 全屏合成（窄工具条 + 红框区活动卡片）
+    let comp_3440 = make_comp(&scene_3440, None);
+    let legend_bottom_3440 = scene_3440.panels.legend.map(|l| l.bottom);
+    let legend_mask_3440 = scene_3440.panels.legend.map(|l| l.mask(&scene_3440.panels.window, arcradar_core::layout::ref_px(arcradar_core::panels::LEGEND_PAD_Y, scene_3440.lay.scale)));
+    println!(
+        "RECT 3440 bar={:?} (w={}, h={}, legend_left={:?}, legend_bottom={:?}, legend_mask={:?}); card={:?} (w={}, h={}, bottom_limit={}, keepout={:?}); gate TITLE={:?}, ICON={:?}",
+        comp_3440.bar.bar_rect, comp_3440.bar.bar_rect.width(), comp_3440.bar.bar_rect.height(),
+        scene_3440.panels.legend.map(|l| l.left), legend_bottom_3440, legend_mask_3440,
+        comp_3440.card.rect, comp_3440.card.rect.width(), comp_3440.card.rect.height(),
+        render::bottom_limit(&scene_3440.lay), arcradar_core::panels::keepout(&scene_3440.lay),
+        scene_3440.lay.rect(arcradar_core::gate::TITLE_RECT),
+        scene_3440.lay.rect([arcradar_core::gate::ICON_X0, arcradar_core::gate::ICON_Y0, arcradar_core::gate::ICON_X1, arcradar_core::gate::ICON_Y1]),
+    );
+    let shot3 = paint_comp(&scene_3440.clean, &comp_3440, false)?;
+    save_png(&out_dir.join("03-3440-overview.png"), &shot3)?;
+    // 附赠一张 3440 右侧图例 + 活动卡片局部原像素裁切，核对卡片落在原生图例下方与 ESC 栏上方的精确间距。
+    let r3 = comp_3440.card.rect;
+    let lx = (r3.x0 - 100).max(0);
+    let rx = (r3.x1 + 120).min(3440);
+    if let Ok(sub) = shot3.roi(opencv::core::Rect::new(lx, 80, rx - lx, 1350)) {
+        if let Ok(m) = sub.try_clone() {
+            save_png(&out_dir.join("03b-3440-right-column-detail.png"), &m)?;
         }
-        let key = out.key.clone().unwrap_or_else(|| "blue-gate_0_whole".into());
-        let (_, layer) = key.split_once('_').and_then(|(m, rest)| Some((m, rest.split('_').next()?.parse::<u32>().ok()?))).unwrap_or(("blue-gate", 0u32));
-        let lay = engine.layout().unwrap_or_else(|| arcradar_core::layout::Layout::new(arcradar_core::layout::Mode::Center, case.expected_w, case.expected_h));
-        let transform = engine.transform().unwrap_or(Similarity { scale: 1.0, tx: 0.0, ty: 0.0 });
-        let geo = engine.geo();
-        let panels = out.panels.clone().unwrap_or_else(|| arcradar_core::panels::Panels {
-            legend: Some(case.legend_fallback), task: None,
-            window: Rect::new(44, 112, case.expected_w - 40, case.expected_h - 112),
-        });
-        let set = app::load_cn_markers(&pack, "blue-gate")?;
-        let cfg = Config::default();
-        let enabled = cfg.enabled_kinds(&pack.kinds);
-        let explicit = cfg.explicit_kinds(&pack.kinds);
-        let active_bits: Vec<u8> = schedule.active_bits("blue-gate", now_ms);
-
-        let mut canvas = clean.clone();
-        if let Some(geo) = geo {
-            let s = render::build(&render::SceneInput {
-                lay: &lay, panels: &panels, transform: &transform, geo: &geo,
-                map: "blue-gate", layer, set: Some(&set), kinds: &pack.kinds,
-                enabled: &enabled, explicit: &explicit, active_bits: &active_bits,
-                config: &cfg, show_markers: true, mouse: None,
-            });
-            assert!(s.scene.panels.is_empty(), "legacy event panel must be gone from map scene");
-            let scene_px = render_overlay_scene(&s.scene, case.expected_w, case.expected_h)?;
-            composite_bgra(&mut canvas, &scene_px, case.expected_w, case.expected_h, 0, 0, 1.0);
-
-            let tag = render::mode_tag_named(&map_zh_of("blue-gate"), "blue-gate", case.seen, Some(&schedule), now_ms);
-            assert_eq!(tag.0, "蓝门");
-            let b = render::toolbar(&render::ToolbarInput {
-                lay: &lay, mode: &tag.0, status: &tag.1, own: tag.2,
-                categories: render::category_counts(&pack.kinds, &enabled),
-                preset: "默认", icon_scale: cfg.icon_scale, badge_alpha: cfg.badge_alpha, recognition: None,
-            });
-            let mut t_ov = Overlay::create_toolbar(&device, windows::Win32::Foundation::RECT { left: 0, top: 0, right: case.expected_w, bottom: case.expected_h }, b.rect).map_err(|e| e.to_string())?;
-            let bw = b.rect.x1 - b.rect.x0;
-            let bh = b.rect.y1 - b.rect.y0;
-            let bar_px = t_ov.render_to_pixels(&b.scene, bw, bh)?;
-            composite_bgra(&mut canvas, &bar_px, bw, bh, b.rect.x0, b.rect.y0, 1.0);
-        }
-
-        let legend = panels.legend.unwrap_or(case.legend_fallback);
-        let hud_layout = event_hud::build_layout(&event_hud::HudInput {
-            map: Some("blue-gate"), seen_event: None, schedule: Some(&schedule), now_ms,
-            followed: &followed, unlocked: false, map_zh: &map_zh_of,
-        });
-        let pos = event_hud::default_hud_pos(
-            (0, 0, case.expected_w, case.expected_h),
-            Some((panels.window.x0, panels.window.y0, panels.window.x1, panels.window.y1)),
-            Some((legend.left, legend.top, legend.left + 240, legend.bottom)),
-            hud_layout.width, hud_layout.height,
-        );
-        let hud_px = render_overlay_scene(&hud_layout.scene, hud_layout.width, hud_layout.height)?;
-        composite_bgra(&mut canvas, &hud_px, hud_layout.width, hud_layout.height, pos.0, pos.1, cfg.event_hud.opacity);
-        save_bgr(&out_dir.join(case.out_name), &canvas)?;
     }
-    println!("ui preview shots written to {}", out_dir.display());
+
+    println!("ui round-2 preview screenshots written to {}", out_dir.display());
     Ok(())
 }
 
@@ -1344,14 +1125,14 @@ fn run_assets_shot(args: &Args) -> Result<(), String> {
         });
         let bar = render::toolbar(&render::ToolbarInput {
             lay: &lay,
-            mode: pack.manifest.maps.get(map_id).map(|m| m.zh.as_str()).unwrap_or(map_id),
-            status: "本局：收获季节",
-            own: true,
+            map_zh: pack.manifest.maps.get(map_id).map(|m| m.zh.as_str()).unwrap_or(map_id),
+            recognition: None,
+            kinds: &pack.kinds,
+            enabled: &enabled,
             categories: render::category_counts(&pack.kinds, &enabled),
             preset: "默认",
-            icon_scale: icon_scale,
-            badge_alpha: cfg.badge_alpha,
-            recognition: None,
+            category_open: None,
+            right_limit: render::safe_right_limit(&lay, None),
         });
         let mut scene = out.scene;
         for p in bar.scene.panels.into_iter() { scene.panels.push(p); }
@@ -1606,7 +1387,6 @@ fn run() -> Result<(), String> {
         && args.ocr_row.is_none()
         && !args.selftest
         && !args.bench
-        && args.event_hud_shot.is_none()
         && args.ui_preview_shot.is_none();
     #[cfg(debug_assertions)]
     {
@@ -1627,7 +1407,6 @@ fn run() -> Result<(), String> {
         (None, None) if args.ocr_row.is_some() => run_ocr_row(&args),
         (None, None) if args.selftest => run_selftest(&args),
         (None, None) if args.bench => run_bench(&args),
-        (None, None) if args.event_hud_shot.is_some() => run_event_hud_shot(&args),
         (None, None) if args.ui_preview_shot.is_some() => run_ui_preview_shot(&args),
         #[cfg(debug_assertions)]
         (None, None) if args.assets_shot.is_some() => run_assets_shot(&args),

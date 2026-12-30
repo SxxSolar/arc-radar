@@ -64,9 +64,6 @@ pub const HUD_DEFAULT_OPACITY: f64 = 0.85;
 pub const HUD_REMIND_MINUTES_MIN: u32 = 1;
 pub const HUD_REMIND_MINUTES_MAX: u32 = 30;
 pub const HUD_DEFAULT_REMIND_MINUTES: u32 = 5;
-/// 托盘「不透明度」子菜单的档位（百分比）。
-pub const HUD_OPACITY_STEPS_PCT: [u32; 5] = [30, 50, 70, 85, 100];
-
 fn de_hud_opacity<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
     let v = f64::deserialize(d)?;
     if v.is_finite() {
@@ -80,7 +77,7 @@ fn de_hud_remind_minutes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, 
     Ok(u32::deserialize(d)?.clamp(HUD_REMIND_MINUTES_MIN, HUD_REMIND_MINUTES_MAX))
 }
 
-/// 常驻「本局事件与排期」悬浮窗的配置。默认关闭（显隐不持久化），默认锁定点击穿透。
+/// 活动排期与关注提醒配置。独立悬浮窗已移除，`position` / `opacity` 仅为兼容旧配置文件保留。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EventHudConfig {
     /// 桌面绝对坐标 `(x, y)`；`None` 表示尚未拖动过，放在目标显示器右上角默认位置。
@@ -146,6 +143,25 @@ fn step(steps: &[f64], current: f64, up: bool) -> f64 {
             // 已经是最小的一档：回到最大的一档。
             .unwrap_or(steps[steps.len() - 1])
     }
+}
+
+/// `steps`（升序）里 `current` 移动 `delta` 档后的值：向上取严格大于 `current` 的档，
+/// 向下取严格小于 `current` 的档，到头后停在最小或最大一档，不绕回另一端。
+fn step_clamped(steps: &[f64], current: f64, delta: i32) -> f64 {
+    let mut value = current;
+    let n = delta.unsigned_abs();
+    for _ in 0..n {
+        let next = if delta > 0 {
+            steps.iter().find(|s| **s > value + 1e-9).copied()
+        } else {
+            steps.iter().rev().find(|s| **s < value - 1e-9).copied()
+        };
+        match next {
+            Some(v) => value = v,
+            None => return if delta > 0 { steps[steps.len() - 1] } else { steps[0] },
+        }
+    }
+    value.clamp(steps[0], steps[steps.len() - 1])
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -229,8 +245,6 @@ pub struct Hotkeys {
     pub cycle_preset: String,
     #[serde(default = "toggle_event_hud")]
     pub toggle_event_hud: String,
-    #[serde(default = "toggle_event_hud_lock")]
-    pub toggle_event_hud_lock: String,
 }
 
 fn toggle_overlay() -> String {
@@ -239,10 +253,6 @@ fn toggle_overlay() -> String {
 
 fn toggle_event_hud() -> String {
     "F8".to_string()
-}
-
-fn toggle_event_hud_lock() -> String {
-    "F7".to_string()
 }
 
 fn toggle_panel() -> String {
@@ -260,7 +270,6 @@ impl Default for Hotkeys {
             toggle_panel: toggle_panel(),
             cycle_preset: cycle_preset(),
             toggle_event_hud: toggle_event_hud(),
-            toggle_event_hud_lock: toggle_event_hud_lock(),
         }
     }
 }
@@ -305,6 +314,13 @@ impl SessionKinds {
         }
     }
 
+    /// 撤销某一个种类的手动开关（回到配置/预设对该种类的判定）。
+    pub fn remove_kind(&mut self, table: &KindTable, id: u16) {
+        if let Some(kind) = table.get(id) {
+            self.0.remove(&kind_key(kind));
+        }
+    }
+
     /// 范围内的每个种类打开。
     pub fn set_all(&mut self, table: &KindTable) {
         for id in 0..table.len() {
@@ -312,6 +328,17 @@ impl SessionKinds {
                 && KindTable::in_scope(&kind.category)
             {
                 self.0.insert(kind_key(kind), true);
+            }
+        }
+    }
+
+    /// 范围内每个种类统一设为 `on`（供顶部「全选 / 全关」一键开关使用）。
+    pub fn set_all_state(&mut self, table: &KindTable, on: bool) {
+        for id in 0..table.len() {
+            if let Some(kind) = table.get(id as u16)
+                && KindTable::in_scope(&kind.category)
+            {
+                self.0.insert(kind_key(kind), on);
             }
         }
     }
@@ -341,10 +368,8 @@ fn in_scope_keys(table: &KindTable) -> Vec<(u16, String)> {
         .collect()
 }
 
-/// `精简` 预设保留的种类：三个撤离点（优先级 0）、上锁的房间与保险箱。
-const MINIMAL_KINDS: [&str; 5] = [
-    "locations/extraction",
-    "locations/hatch",
+/// `精简` 预设保留的种类：升降机、上锁的房间与保险箱（撤离点与暗门有游戏原生醒目标记，不纳入精简）。
+const MINIMAL_KINDS: [&str; 3] = [
     "locations/mast_lift",
     "locations/locked_room",
     "containers/security_breach",
@@ -371,7 +396,7 @@ fn builtin_presets() -> BTreeMap<String, Preset> {
         },
     );
     // 其余每个种类都被点名并关闭：默认打开的内置种类（武器箱、补给站等）不能在
-    // 「只要撤离点、上锁的房间和保险箱」之后仍然留着。
+    // 「只要升降机、上锁的房间和保险箱」之后仍然留着。
     let kinds = in_scope_keys(&KindTable::builtin())
         .into_iter()
         .map(|(_, key)| {
@@ -479,6 +504,16 @@ impl Config {
     /// 徽标不透明度的下一档：往淡走，最淡一档之后回到最浓一档。
     pub fn next_badge_alpha(&self) -> f64 {
         step(&BADGE_ALPHA_STEPS, self.badge_alpha, false)
+    }
+
+    /// 图标大小按 `delta` 档步进（正数往大、负数往小），夹在档位数组两端不循环。
+    pub fn adjust_icon_scale(&self, delta: i32) -> f64 {
+        step_clamped(&ICON_SCALE_STEPS, self.icon_scale, delta)
+    }
+
+    /// 徽标不透明度按 `delta` 档步进（正数更实、负数更透），夹在档位数组两端不循环。
+    pub fn adjust_badge_alpha(&self, delta: i32) -> f64 {
+        step_clamped(&BADGE_ALPHA_STEPS, self.badge_alpha, delta)
     }
 
     /// 记下手动调整的种类开关：应用在工具栏或种类选择器改动开关之后调用，随配置一起写出。
@@ -741,7 +776,6 @@ mod tests {
         std::fs::write(&path, r#"{"monitor": 2, "hotkeys": {"toggle_panel": "F6"}}"#).unwrap();
         let c = Config::load(&path).unwrap();
         assert_eq!(c.hotkeys.toggle_event_hud, "F8");
-        assert_eq!(c.hotkeys.toggle_event_hud_lock, "F7");
         assert_eq!(c.event_hud, EventHudConfig::default());
         assert_eq!(c.event_hud.position, None);
         assert!((c.event_hud.opacity - 0.85).abs() < 1e-9);
@@ -752,16 +786,14 @@ mod tests {
         std::fs::write(&path, r#"{"hotkeys":{"toggle_overlay":"F9"}}"#).unwrap();
         let partial = Config::load(&path).unwrap();
         assert_eq!(partial.hotkeys.toggle_event_hud, "F8");
-        assert_eq!(partial.hotkeys.toggle_event_hud_lock, "F7");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn default_hotkeys_bind_f7_to_hud_lock_without_conflicts() {
+    fn default_hotkeys_bind_activity_card_without_f7_and_without_conflicts() {
         let hk = Hotkeys::default();
-        assert_eq!(hk.toggle_event_hud_lock, "F7");
+        assert_eq!(hk.toggle_event_hud, "F8");
         let combos = [
-            &hk.toggle_event_hud_lock,
             &hk.toggle_event_hud,
             &hk.toggle_overlay,
             &hk.toggle_panel,
@@ -769,6 +801,64 @@ mod tests {
         ];
         let unique: std::collections::HashSet<&&String> = combos.iter().collect();
         assert_eq!(unique.len(), combos.len(), "默认热键不得互相冲突: {hk:?}");
+        let json = serde_json::to_string(&hk).expect("serialize hotkeys");
+        assert!(!json.contains("toggle_event_hud_lock"), "不再写出解绑的锁热键字段: {json}");
+    }
+
+    #[test]
+    fn legacy_config_with_removed_hud_fields_and_lock_hotkey_still_loads() {
+        let text = r#"{
+            "event_hud": {
+                "position": [640, 120],
+                "opacity": 0.7,
+                "remind_minutes": 8,
+                "followed": ["Harvester", "Lush Blooms"]
+            },
+            "hotkeys": {
+                "toggle_event_hud": "F8",
+                "toggle_event_hud_lock": "F7",
+                "toggle_panel": "F10"
+            }
+        }"#;
+        let c: Config = serde_json::from_str(text).expect("旧版配置反序列化必须成功");
+        assert_eq!(c.event_hud.remind_minutes, 8);
+        assert_eq!(c.event_hud.followed, vec!["Harvester".to_string(), "Lush Blooms".to_string()]);
+        assert_eq!(c.event_hud.position, Some([640, 120]));
+        assert!((c.event_hud.opacity - 0.7).abs() < 1e-9);
+        assert_eq!(c.hotkeys.toggle_event_hud, "F8");
+        assert_eq!(c.hotkeys.toggle_panel, "F10");
+        assert_eq!(c.hotkeys.toggle_overlay, "F9");
+        assert_eq!(c.hotkeys.cycle_preset, "F11");
+    }
+
+    #[test]
+    fn icon_scale_and_alpha_adjust_clamp_at_both_ends_without_wrapping() {
+        let mut c = Config::default();
+        c.icon_scale = 1.0;
+        assert_eq!(c.adjust_icon_scale(-1), 0.8);
+        c.icon_scale = 0.8;
+        assert_eq!(c.adjust_icon_scale(-1), 0.6);
+        c.icon_scale = 0.6;
+        assert_eq!(c.adjust_icon_scale(-1), 0.6, "最小档再减仍是最小档");
+        assert_eq!(c.adjust_icon_scale(-10), 0.6);
+        assert_eq!(c.adjust_icon_scale(1), 0.8);
+        c.icon_scale = 2.0;
+        assert_eq!(c.adjust_icon_scale(1), 2.0, "最大档再加仍是最大档");
+        assert_eq!(c.adjust_icon_scale(10), 2.0);
+        c.icon_scale = 1.1;
+        assert_eq!(c.adjust_icon_scale(1), 1.25, "非档位值向上取更大一档");
+        c.icon_scale = 1.1;
+        assert_eq!(c.adjust_icon_scale(-1), 1.0, "非档位值向下取更小一档");
+
+        c.badge_alpha = 1.0;
+        assert_eq!(c.adjust_badge_alpha(1), 1.0, "最实档再加不越过 100%");
+        assert_eq!(c.adjust_badge_alpha(-1), 0.8);
+        c.badge_alpha = 0.2;
+        assert_eq!(c.adjust_badge_alpha(-1), 0.2, "最透档再减仍是 20%");
+        assert_eq!(c.adjust_badge_alpha(1), 0.4);
+        c.badge_alpha = 0.85;
+        assert_eq!(c.adjust_badge_alpha(1), 1.0);
+        assert_eq!(c.adjust_badge_alpha(-1), 0.8);
     }
 
     #[test]
@@ -940,8 +1030,8 @@ mod tests {
         assert_eq!(on.len(), table.len());
         assert!(on[usize::from(table.id_of("containers", "box").expect("box"))]);
         assert!(!on[usize::from(table.id_of("containers", "security_breach").expect("safe"))]);
-        assert!(on[usize::from(table.id_of("locations", "extraction").expect("exit"))]);
-        assert_eq!(on.iter().filter(|v| **v).count(), 16 - 1 + 1);
+        assert!(!on[usize::from(table.id_of("locations", "extraction").expect("exit"))]);
+        assert_eq!(on.iter().filter(|v| **v).count(), 14 - 1 + 1);
     }
 
     #[test]
@@ -978,15 +1068,13 @@ mod tests {
     }
 
     #[test]
-    fn the_minimal_preset_keeps_exits_locked_rooms_and_safes() {
+    fn the_minimal_preset_keeps_lifts_locked_rooms_and_safes_without_exits() {
         let table = KindTable::builtin();
         let mut c = Config::default();
         c.kinds.insert("nature/moss".into(), true);
         assert_eq!(c.apply("精简", &table), Ok(true));
         let on = c.enabled_kinds(&table);
         for (category, subcategory) in [
-            ("locations", "extraction"),
-            ("locations", "hatch"),
             ("locations", "mast_lift"),
             ("locations", "locked_room"),
             ("containers", "security_breach"),
@@ -994,8 +1082,10 @@ mod tests {
             let id = table.id_of(category, subcategory).expect("kind");
             assert!(on[usize::from(id)], "{category}/{subcategory}");
         }
-        // 「只要」包括那些默认打开的种类。
-        assert_eq!(on.iter().filter(|v| **v).count(), 5);
+        // 撤离点与暗门在精简预设里也保持关闭。
+        assert!(!on[usize::from(table.id_of("locations", "extraction").expect("extraction"))]);
+        assert!(!on[usize::from(table.id_of("locations", "hatch").expect("hatch"))]);
+        assert_eq!(on.iter().filter(|v| **v).count(), 3);
         assert!(!on[usize::from(table.id_of("containers", "weapon_case").expect("weapon case"))]);
     }
 
@@ -1063,7 +1153,7 @@ mod tests {
         assert!(!on[usize::from(fuel)], "the kind is off for this session");
         assert!(named[usize::from(fuel)], "and named, so the session switch shows");
         assert_eq!(on[usize::from(other)], before, "another kind is untouched");
-        assert_eq!(c.kinds_with(&table, s.switches()).0.iter().filter(|v| **v).count(), 15, "the config still defaults 16 and only one is off here");
+        assert_eq!(c.kinds_with(&table, s.switches()).0.iter().filter(|v| **v).count(), 13, "the config defaults 14 and turning fuel-cell off leaves 13");
         s.set_kind(&table, fuel, true);
         let (on, _) = c.kinds_with(&table, s.switches());
         assert!(on[usize::from(fuel)]);
@@ -1140,7 +1230,7 @@ mod tests {
         assert_eq!(c.cycle(&table), "全部");
         assert!(c.enabled_kinds(&table).iter().all(|v| *v));
         assert_eq!(c.cycle(&table), "精简");
-        assert_eq!(c.enabled_kinds(&table).iter().filter(|v| **v).count(), 5);
+        assert_eq!(c.enabled_kinds(&table).iter().filter(|v| **v).count(), 3);
         assert_eq!(c.cycle(&table), "默认");
         assert_eq!(c.enabled_kinds(&table), table.defaults());
         assert_eq!(c.cycle(&table), "全部");
