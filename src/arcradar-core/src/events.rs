@@ -239,7 +239,7 @@ fn entries(list: &[CnEntry]) -> Vec<Event> {
         .collect()
 }
 
-/// 离线 `mapId` → 我们的地图 id。Pendola Pass 没有离线 id。
+/// 离线 `mapId` → 我们的地图 id。未开放的地图（如国服尚未开放的 `FrozenTrail`）返回 `None`。
 pub fn cn_map(cn_map_id: &str) -> Option<&'static str> {
     Some(match cn_map_id {
         "TheDam" => "dam",
@@ -597,6 +597,7 @@ mod tests {
         assert_eq!(cn_map("MountainCompound"), Some("stella-montis"));
         assert_eq!(cn_map("TheDam"), Some("dam"));
         assert_eq!(cn_map("PendolaPass"), None, "Pendola Pass has no CN id");
+        assert_eq!(cn_map("FrozenTrail"), None, "国服尚未开放该地图");
         assert_eq!(cn_event("Wind Storm"), "Hurricane");
         assert_eq!(cn_event("Buried Treasure"), "Beachcombing");
         assert_eq!(cn_event("Night Raid"), "Night Raid");
