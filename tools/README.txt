@@ -1,4 +1,4 @@
-ArcRadar — 弧光猎人资源点位叠加层 v0.1.1
+ArcRadar — 弧光猎人资源点位叠加层 v0.2.0
 
 这是什么
   只读屏幕像素和离线数据包：打开游戏内地图时，把资源点位画在地图上，
@@ -7,7 +7,7 @@ ArcRadar — 弧光猎人资源点位叠加层 v0.1.1
 
 怎么用
   1. 解压到任意文件夹，保持 arcradar-app.exe 与 data\ 在同一目录。
-     也可以只用单文件版 ArcRadar-single-0.1.1.exe：数据包已附加在 exe 尾部，第一次运行时
+     也可以只用单文件版 ArcRadar-single-0.2.0.exe：数据包已附加在 exe 尾部，第一次运行时
      自动解到 %LOCALAPPDATA%\ArcRadar\data-<摘要>，无需附带 data 文件夹。
   2. 游戏以无边框或窗口化全屏运行；独占全屏下叠加层不可见。
   3. 双击 arcradar-app.exe。首次运行会弹出一次性风险说明，点「确定」后开始工作。
